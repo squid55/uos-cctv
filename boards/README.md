@@ -91,12 +91,60 @@ PC 측 `/api/events` schema 는 [docs/PROTOCOL.md §2](../docs/PROTOCOL.md#2-pos
 
 ---
 
-## 다음: Docker Compose per 보드 (Phase B, TBD)
+## Docker Compose per 보드 (Phase B, optional)
 
-각 보드 셋업을 image registry로 더 쉽게:
-- `boards/orin/Dockerfile` — `FROM nvcr.io/nvidia/l4t-tensorrt:r8.5.x` + ultralytics + fall_detection.py
-- `boards/rpi5/Dockerfile` — `FROM hailo-ai/hailort-base:4.23.0` + gst-libcamera plugins + pose_server.py
-- `boards/orin/docker-compose.yml`, `boards/rpi5/docker-compose.yml`
-- 보드 셋업: `git clone uos-cctv && cd boards/<name> && docker compose up -d`
+각 보드에 [`Dockerfile`](orin/Dockerfile) + [`docker-compose.yml`](orin/docker-compose.yml) 포함 (Orin, RPi 5). Native systemd 대신 Docker 사용 시:
 
-자세한 검토는 README §11 의 "Roadmap" + 본 repo의 [Roadmap 표](../README.md#121-roadmap) 참고.
+| 보드 | 적합도 | Base image | NPU/GPU access |
+|---|---|---|---|
+| **Orin** | ★★★ | `nvcr.io/nvidia/l4t-tensorrt:r36.2.0-runtime` | `runtime: nvidia` |
+| **RPi 5** | ★★ | `debian:trixie-slim` + Hailo apt | `devices: /dev/hailo0` + `privileged: true` (libcamera) |
+| Nano | ★ | `nvcr.io/nvidia/l4t-base:r32.7.1` | 옛 L4T, EOL 가까움 — native 권장 |
+| RPi 3B | ☆ | (1GB RAM에 Docker overhead 부담) | native 유지 ([rpi-camera-dvr](https://github.com/squid55/rpi-camera-dvr) 참고) |
+
+### Quick Start (Orin)
+
+```bash
+# 보드 위에서
+git clone https://github.com/squid55/uos-cctv.git
+cd uos-cctv/boards/orin
+export PC_EVENTS_URL="http://uos-cctv:9090/api/events"
+
+# Image 빌드 (또는 ghcr.io에서 pull)
+docker build -t ghcr.io/squid55/uos-cctv-orin:1.0 .
+
+# Fall Detection mode
+docker compose up -d fall-detection
+
+# 또는 YOLOv8 Detection mode
+docker compose --profile yolo up -d yolo-stream
+```
+
+### Quick Start (RPi 5)
+
+```bash
+# 보드 위에서. Hailo SDK는 host의 apt repo에서 이미 설치되어 있어야 (image가 host volume 마운트로 사용)
+cd uos-cctv/boards/rpi5
+export PC_EVENTS_URL="http://uos-cctv:9090/api/events"
+
+# (선택) hailo-tappas-core .deb 파일을 image에 cooking 시:
+#   mkdir hailo-debs
+#   apt download hailo-tappas-core python3-hailo-tappas hailort
+#   mv *.deb hailo-debs/
+
+docker build -t ghcr.io/squid55/uos-cctv-rpi5:1.0 .
+docker compose up -d
+```
+
+### Phase C — GitHub Container Registry + CI (TBD)
+
+main push 시 GitHub Actions가 multi-arch (linux/arm64) image 자동 빌드 + ghcr.io push:
+- `ghcr.io/squid55/uos-cctv-orin:1.0` / `:latest`
+- `ghcr.io/squid55/uos-cctv-rpi5:1.0` / `:latest`
+
+보드 셋업:
+```bash
+docker compose pull && docker compose up -d   # build 단계 skip
+```
+
+자세한 검토 + Kubernetes/K3s 비교는 [README §11 Related Projects](../README.md#11-related-projects--comparison) + [Roadmap](../README.md#121-roadmap) 참고.

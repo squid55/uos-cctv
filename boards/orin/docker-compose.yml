@@ -1,0 +1,52 @@
+# Jetson Orin Nano — Fall Detection / YOLOv8 Detection 두 mode
+#
+# 사용:
+#   export PC_EVENTS_URL="http://uos-cctv:9090/api/events"
+#   docker compose up -d fall-detection      # 또는 yolo-stream
+#
+# 모드 전환:
+#   docker compose stop fall-detection
+#   docker compose up -d yolo-stream
+#
+# 이미지 갱신 (ghcr push 후):
+#   docker compose pull && docker compose up -d
+
+services:
+  fall-detection:
+    image: ghcr.io/squid55/uos-cctv-orin:1.0
+    container_name: uos-cctv-orin-fall
+    restart: unless-stopped
+    runtime: nvidia                        # nvidia-container-runtime 필요
+    network_mode: host                     # 보드 IP 그대로 노출 (8081 + outbound POST)
+    devices:
+      - /dev/video0:/dev/video0            # IMX219 CSI
+      # nvargus / nvvidconv 디바이스는 nvidia runtime이 자동 mount
+    volumes:
+      - orin-tensorrt-cache:/root          # yolov8n-pose.engine 캐시
+      - /tmp/argus_socket:/tmp/argus_socket  # nvarguscamerasrc 소켓
+    environment:
+      PC_EVENTS_URL: ${PC_EVENTS_URL:-http://uos-cctv:9090/api/events}
+      HEALTH_PORT: 8081
+    command: ["python3", "-u", "/opt/app/fall_detection.py"]
+
+  # 두 service는 같은 카메라 점유 → 동시 실행 X. 토글로 사용.
+  yolo-stream:
+    image: ghcr.io/squid55/uos-cctv-orin:1.0
+    container_name: uos-cctv-orin-yolo
+    profiles: ["yolo"]                     # 기본 시작 X. `docker compose --profile yolo up -d` 로 활성
+    restart: unless-stopped
+    runtime: nvidia
+    network_mode: host
+    devices:
+      - /dev/video0:/dev/video0
+    volumes:
+      - orin-tensorrt-cache:/root
+      - /tmp/argus_socket:/tmp/argus_socket
+    environment:
+      PC_EVENTS_URL: ${PC_EVENTS_URL:-http://uos-cctv:9090/api/events}
+      HEALTH_PORT: 8080
+    command: ["python3", "-u", "/opt/app/yolo_stream2.py"]
+
+volumes:
+  orin-tensorrt-cache:
+    name: uos-cctv-orin-tensorrt-cache

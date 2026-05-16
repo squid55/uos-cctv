@@ -1,0 +1,33 @@
+# Raspberry Pi 5 + Hailo-8L — Pose Server + Fall Detection
+#
+# 전제:
+#   - 보드에 Hailo-8L PCIe + hailo-pcie-driver 정상 로딩 (/dev/hailo0 존재)
+#   - 보드 user가 'docker' 그룹 멤버 또는 sudo 사용
+#   - libcamera 카메라(IMX477) 인식 완료 (rpicam-hello로 사전 검증)
+#
+# 사용:
+#   export PC_EVENTS_URL="http://uos-cctv:9090/api/events"
+#   docker compose up -d
+
+services:
+  pose-server:
+    image: ghcr.io/squid55/uos-cctv-rpi5:1.0
+    container_name: uos-cctv-rpi5-pose
+    restart: unless-stopped
+    network_mode: host                       # 8080 + outbound POST
+    privileged: true                          # libcamera + PCIe 접근에 필요
+    devices:
+      - /dev/hailo0:/dev/hailo0               # NPU
+    volumes:
+      # Hailo HEF 모델 파일 (host에 hailo-models apt로 설치된 경우)
+      - /usr/share/hailo-models:/usr/share/hailo-models:ro
+      # Hailo tappas post-processing .so (host)
+      - /usr/lib/aarch64-linux-gnu/hailo:/usr/lib/aarch64-linux-gnu/hailo:ro
+      # libcamera 카메라 metadata
+      - /run/udev:/run/udev:ro
+      # libcamera tuning files (IMX477 IPA)
+      - /usr/share/libcamera:/usr/share/libcamera:ro
+    environment:
+      PC_EVENTS_URL: ${PC_EVENTS_URL:-http://uos-cctv:9090/api/events}
+      QT_QPA_PLATFORM: offscreen
+      LIBCAMERA_IPA_MODULE_PATH: /usr/lib/aarch64-linux-gnu/libcamera

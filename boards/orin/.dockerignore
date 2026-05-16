@@ -1,0 +1,6 @@
+README.md
+docker-compose.yml
+.dockerignore
+systemd/
+__pycache__/
+*.pyc
