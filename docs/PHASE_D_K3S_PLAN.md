@@ -177,26 +177,101 @@ Week 11 p.28 "Kubernetes Networking" + Week 6 VXLAN 슬라이드의 자연스러
 
 ## 8. PoC 단계별 계획
 
-### Phase D-1 — Single-node K3s on PC (1일)
-- `curl -sfL https://get.k3s.io | sh -` (PC 만)
-- `multi_board_viewer.py` 를 Deployment + NodePort Service 로 띄움
+### Phase D-1 — Single-node K3s on PC (반나절)
+
+**중요**: 본 PoC 에서 `multi_board_viewer.py` (PC 모놀리식) 는 **컨테이너화 안 함**. PC native systemd 그대로. 컨테이너화는 가치 대비 비용 (1800 LOC + SSH key + .env) 이 큼 — Phase E 에서 MSA 분리 검토.
+
+- PC: `curl -sfL https://get.k3s.io | sh -`
+- `~/.kube/config` 셋업 (`sudo cp /etc/rancher/k3s/k3s.yaml ~/.kube/config && sudo chown $USER:$USER ~/.kube/config`)
+- Namespace + ConfigMap 적용:  `kubectl apply -f k8s/00-namespace.yaml`
 - 보드 4개는 Phase B Docker Compose 그대로 유지
-- 목표: `kubectl get pods -n uos-cctv` 가 동작, NodePort 30090 에서 dashboard 접근
+- **목표**: `kubectl get nodes` 가 x13 Ready, dashboard 정상 동작 (영향 0 검증)
 
 ### Phase D-2 — Orin worker 합류 (1-2일)
-- Orin 에 `curl -sfL https://get.k3s.io | K3S_URL=https://<PC>:6443 K3S_TOKEN=<token> sh -`
-- NVIDIA device plugin 설치
-- `boards/orin/k8s/fall-detection-deployment.yaml` 추가
-- 목표: Orin pod 가 PC 의 `/api/events` 로 fall event 정상 POST
+- Orin 위: `curl -sfL https://get.k3s.io | K3S_URL=https://<PC>:6443 K3S_TOKEN=<token> sh -`
+- PC: `kubectl label node orin accelerator=nvidia-tegra-orin board=orin`
+- NVIDIA device plugin: `kubectl apply -f https://raw.githubusercontent.com/NVIDIA/k8s-device-plugin/v0.14.5/nvidia-device-plugin.yml`
+- Orin Phase B compose down: `ssh jetson-nx@orin "cd ~/uos-cctv/boards/orin && docker compose down"`
+- Manifest 적용: `kubectl apply -f boards/orin/k8s/fall-detection.yaml`
+- **목표**: Orin pod Running + PC `/api/events` 에 fall event 정상 POST
 
 ### Phase D-3 — RPi 5 + Nano worker 합류 (1-2일)
-- 동일 방식. RPi 5 는 hostPath 로 `/dev/hailo0` 노출
-- 목표: 3 worker 모두 Ready, 보드별 Pod 정상 동작
+- 동일 방식. RPi 5 는 manifest 의 hostPath 로 `/dev/hailo0` 노출
+- Nano L4T R32 호환 미검증 → 호환 실패 시 cluster 외부 격리 유지
+- 적용: `kubectl apply -f boards/rpi5/k8s/pose-server.yaml`
+- **목표**: 3 worker 모두 Ready, 보드별 Pod 정상 동작
 
-### Phase D-4 — RollOut & self-heal 검증 (1일)
+### Phase D-4 — RollOut & self-heal **+ KPI 측정** (1일)
 - `kubectl rollout restart deployment/fall-detection`
 - Orin SSH 로 강제 reboot → kubelet restart 시 pod auto-recover 확인
-- 목표: Week 11 p.6 "Auto Healing" 시연 영상 1개
+- **목표**: Week 11 p.6 "Auto Healing" 시연 영상 + 아래 KPI 3개 정량 측정
+
+#### KPI 1 — 보드 fault 복구 시간 (Auto Healing)
+Phase B 의 수동 SSH 재시작 vs K3s kubelet 자동 복구 비교.
+
+```bash
+# 측정: Pod 강제 종료 → 새 Pod Running 까지
+T0=$(date +%s)
+kubectl -n uos-cctv delete pod -l app=fall-detection --grace-period=0 --force
+while [ "$(kubectl -n uos-cctv get pod -l app=fall-detection -o jsonpath='{.items[0].status.phase}')" != "Running" ]; do
+  sleep 1
+done
+T1=$(date +%s)
+echo "Recover time: $((T1 - T0))s"
+```
+
+- Phase B baseline (수동 SSH): 사용자 인지 시간 5분 + SSH + systemctl ~30초 = **~5~10분**
+- Phase D 기대값: **~30~60초** (image cached, TensorRT engine hostPath 보존 전제)
+- 측정 3회 평균을 README §4 표에 기재
+
+#### KPI 2 — 4보드 동시 배포 시간 (Atomic Rollout)
+새 이미지 (예: `:v1.1`) 를 4보드 동시 갱신 — Phase B (SSH 순차) vs K3s (kubectl 한 번) 비교.
+
+```bash
+# Phase B 시뮬레이션: SSH 순차 (~예상 측정)
+T0=$(date +%s)
+for board in orin rpi5 nano; do
+  ssh $board "cd ~/uos-cctv/boards/$board && docker compose pull && docker compose up -d"
+done
+T1=$(date +%s); echo "Phase B deploy: $((T1-T0))s"
+
+# Phase D: image tag 갱신 후 atomic apply
+T0=$(date +%s)
+kubectl set image deployment/fall-detection fall-detection=ghcr.io/squid55/uos-cctv-orin:v1.1 -n uos-cctv
+kubectl set image deployment/pose-server   pose-server=ghcr.io/squid55/uos-cctv-rpi5:v1.1   -n uos-cctv
+kubectl -n uos-cctv rollout status deployment/fall-detection
+kubectl -n uos-cctv rollout status deployment/pose-server
+T1=$(date +%s); echo "Phase D deploy: $((T1-T0))s"
+```
+
+- Phase B baseline: **~10분** (4×SSH + 4×image pull 직렬)
+- Phase D 기대값: **~1-2분** (병렬 + atomic rollback 가능)
+
+#### KPI 3 — 새 보드 추가 셋업 시간
+보드 1대 cluster 합류 + 첫 Pod Running 까지.
+
+```bash
+# 새 보드에서 stopwatch:
+# 1) k3s agent install:  curl -sfL https://get.k3s.io | K3S_URL=... K3S_TOKEN=... sh -
+# 2) PC 에서:             kubectl label node <new> board=<type>
+# 3) PC 에서:             kubectl apply -f boards/<type>/k8s/<deploy>.yaml
+# 4) Pod Running 까지 대기
+
+# 측정: 1~4 총 wall-clock
+```
+
+- Phase B baseline: **~4시간** (apt install + systemd unit + .env + SSH key + 코드 git pull + 수동 검증)
+- Phase D 기대값: **~10-15분** (k3s install + label + apply)
+
+#### KPI 표 (README §4 에 박을 형태 — 측정 완료 후 채움)
+
+| KPI | Phase B (측정) | Phase D (측정) | 개선 비율 |
+|---|---|---|---|
+| 보드 fault 복구 시간 | _측정 예정_ | _측정 예정_ | — |
+| 4보드 동시 배포 시간 | _측정 예정_ | _측정 예정_ | — |
+| 새 보드 추가 셋업 시간 | _측정 예정_ | _측정 예정_ | — |
+
+검증 영상/스크린샷 3개를 README §4 에 link (학기 과제 결과물).
 
 ### Phase D-5 — Helm chart (선택, 2-3일)
 - `charts/uos-cctv/` 작성, `helm install uos-cctv ./charts/uos-cctv`

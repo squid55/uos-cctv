@@ -1,0 +1,83 @@
+# Raspberry Pi 5 + Hailo-8L — Pose Server Deployment
+#
+# 적용:
+#   kubectl apply -f boards/rpi5/k8s/pose-server.yaml
+#
+# 전제 (Phase D-3):
+#   - RPi 5 가 K3s worker 로 합류
+#   - 노드 라벨링:  kubectl label node rpi5 accelerator=hailo-8l board=rpi5
+#   - Hailo PCIe driver 가 host 에 정상 (lspci | grep -i hailo)
+#   - libcamera + hailo-tappas-core 가 host apt 로 설치됨 (hostPath mount)
+#   - Phase B Docker Compose 는 stop
+#
+# 강의 인용:
+#   Week 11 p.24 nodeSelector — Hailo NPU 있는 노드에만
+#   Week 4 p.16 Containers: cons — Host OS dependency
+#   본 repo ADR #5 — GStreamer + hailofilter `.so` 직접 사용
+#
+# 주의:
+#   Hailo 공식 K8s device plugin 부재 → /dev/hailo0 hostPath + privileged 우회
+#   향후 공식 plugin 등장 시 hailo.ai/npu 같은 resource limit 으로 교체
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pose-server
+  namespace: uos-cctv
+  labels:
+    app: pose-server
+    board: rpi5
+spec:
+  replicas: 1
+  strategy: { type: Recreate }                  # 카메라 점유 충돌 회피
+  selector:
+    matchLabels: { app: pose-server }
+  template:
+    metadata:
+      labels: { app: pose-server, board: rpi5 }
+    spec:
+      nodeSelector:
+        accelerator: hailo-8l
+      hostNetwork: true                         # 8080 그대로 노출
+      restartPolicy: Always
+      containers:
+        - name: pose-server
+          image: ghcr.io/squid55/uos-cctv-rpi5:latest
+          imagePullPolicy: Always
+          envFrom:
+            - configMapRef: { name: uos-cctv-config }
+          env:
+            - { name: QT_QPA_PLATFORM,           value: "offscreen" }
+            - { name: LIBCAMERA_IPA_MODULE_PATH, value: "/usr/lib/aarch64-linux-gnu/libcamera" }
+          resources:
+            limits: { memory: 2Gi }
+            requests: { cpu: 500m, memory: 512Mi }
+          securityContext:
+            privileged: true                    # libcamera + PCIe 접근
+          volumeMounts:
+            - { name: hailo-dev,        mountPath: /dev/hailo0 }
+            - { name: hailo-models,     mountPath: /usr/share/hailo-models,        readOnly: true }
+            - { name: hailo-tappas,     mountPath: /usr/lib/aarch64-linux-gnu/hailo, readOnly: true }
+            - { name: libcamera-share,  mountPath: /usr/share/libcamera,           readOnly: true }
+            - { name: udev,             mountPath: /run/udev,                      readOnly: true }
+          livenessProbe:
+            httpGet: { path: /snapshot, port: 8080 }
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet: { path: /snapshot, port: 8080 }
+            initialDelaySeconds: 20
+            periodSeconds: 10
+      volumes:
+        - name: hailo-dev
+          hostPath: { path: /dev/hailo0,                            type: CharDevice }
+        - name: hailo-models
+          hostPath: { path: /usr/share/hailo-models,                type: Directory }
+        - name: hailo-tappas
+          hostPath: { path: /usr/lib/aarch64-linux-gnu/hailo,       type: Directory }
+        - name: libcamera-share
+          hostPath: { path: /usr/share/libcamera,                   type: Directory }
+        - name: udev
+          hostPath: { path: /run/udev,                              type: Directory }

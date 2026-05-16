@@ -1,0 +1,65 @@
+# Jetson Nano — MJPEG Camera Stream Deployment
+#
+# 적용:
+#   kubectl apply -f boards/nano/k8s/camera-stream.yaml
+#
+# 전제 (Phase D-3):
+#   - Jetson Nano 가 K3s worker 로 합류 (L4T R32 호환 주의)
+#   - 노드 라벨링:  kubectl label node nano accelerator=nvidia-tegra-maxwell board=nano
+#   - Phase B native systemd (camera-stream.service) 는 stop
+#
+# 강의 인용:
+#   Week 11 p.24 nodeSelector (boards/nano 만)
+#
+# 주의:
+#   L4T R32 (Ubuntu 18.04) + 옛 containerd 호환 미검증.
+#   호환 안 되면 nano 는 cluster 외부 격리 유지 (RPi 3B 와 동일)
+#
+# 본 보드는 AI inference 안 함 — 단순 MJPEG stream 만.
+# 그래서 GPU resource limit 없음, image 도 가벼움.
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: camera-stream
+  namespace: uos-cctv
+  labels:
+    app: camera-stream
+    board: nano
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: { app: camera-stream }
+  template:
+    metadata:
+      labels: { app: camera-stream, board: nano }
+    spec:
+      nodeSelector:
+        board: nano                             # nano 전용
+      hostNetwork: true                         # 8080 그대로
+      restartPolicy: Always
+      containers:
+        - name: camera-stream
+          # Jetson Nano image 는 별도 빌드 필요 (boards/nano/Dockerfile 미작성 — Phase D-3 시 추가)
+          # 임시: stream_server.py 를 hostPath 로 mount + python 시스템에서 실행 (privileged)
+          image: nvcr.io/nvidia/l4t-base:r32.7.1
+          command: ["python3", "-u", "/opt/app/stream_server.py"]
+          envFrom:
+            - configMapRef: { name: uos-cctv-config }
+          resources:
+            limits: { memory: 1Gi }
+          securityContext:
+            privileged: true                    # /dev/video0 + nvarguscamerasrc
+          volumeMounts:
+            - { name: app,           mountPath: /opt/app }
+            - { name: argus-socket,  mountPath: /tmp/argus_socket }
+          readinessProbe:
+            httpGet: { path: /, port: 8080 }
+            initialDelaySeconds: 15
+            periodSeconds: 10
+      volumes:
+        - name: app
+          hostPath: { path: /home/hhj/uos-cctv/boards/nano, type: Directory }
+        - name: argus-socket
+          hostPath: { path: /tmp/argus_socket, type: Socket }

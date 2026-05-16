@@ -409,6 +409,18 @@ Fall detection latency (보드 → PC `/api/events` 도달):
 - Jetson Orin: 측정 시 **< 100 ms** (Tailscale direct P2P)
 - RPi 5: **< 80 ms** (가까운 망)
 
+### 4.1 Phase D KPI (Orchestration 효과 측정 — 채울 예정)
+
+[Phase D — K3s edge cluster](docs/PHASE_D_K3S_PLAN.md) 시연 시 다음 3개 KPI 를 정량 측정해 강의 자료의 추상적 capability ("Auto Healing", "Rolling Update") 가 본 프로젝트에서 입증된 형태로 기록한다. 측정 절차는 [PHASE_D_K3S_PLAN.md §8 Phase D-4](docs/PHASE_D_K3S_PLAN.md#phase-d-4--rollout--self-heal--kpi-측정-1일).
+
+| KPI | Phase B (현재) | Phase D (목표) | 측정 |
+|---|---|---|---|
+| **보드 fault → 복구 시간** (Week 11 p.6 Auto Healing) | ~5~10분 (사용자 인지 + 수동 SSH `systemctl restart`) | **~30~60초** (kubelet 자동) | Pod `delete --force` 후 새 Pod Running 까지 wall-clock |
+| **4보드 동시 코드 배포 시간** (Week 11 p.6 Rolling Update) | ~10분 (SSH×4 + image pull 직렬) | **~1-2분** (`kubectl set image` + atomic) | image tag 갱신 후 `kubectl rollout status` 완료까지 |
+| **새 보드 추가 셋업 시간** (Week 11 p.6 Orchestration) | ~4시간 (apt + systemd unit + SSH key + .env + git pull + 수동 검증) | **~10-15분** (k3s install + label + apply) | `curl get.k3s.io \| sh` 시작부터 Pod Running 까지 |
+
+값은 **Phase D-4 완료 시 3회 평균으로 채움**. 측정 영상/스크린샷 link 도 추가 (학기 과제 결과물).
+
 ---
 
 ## 5. Repository Layout

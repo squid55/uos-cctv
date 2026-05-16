@@ -1,0 +1,134 @@
+# Jetson Orin Nano — Fall Detection Deployment
+#
+# 적용:
+#   kubectl apply -f boards/orin/k8s/fall-detection.yaml
+#
+# 전제 (Phase D-2):
+#   - Orin 이 K3s worker 로 합류 (k3s agent install)
+#   - 노드 라벨링:  kubectl label node orin accelerator=nvidia-tegra-orin board=orin
+#   - NVIDIA device plugin 배포됨
+#   - ghcr.io/squid55/uos-cctv-orin:latest 가 public visibility
+#   - Phase B Docker Compose 는 stop:  ssh jetson-nx@orin "cd uos-cctv/boards/orin && docker compose down"
+#
+# 강의 인용:
+#   Week 11 p.13 Pod / p.20 Deployment / p.24 nodeSelector
+#   Week 4 p.16 Containers: cons — Host OS dependency → nodeSelector 필수
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fall-detection
+  namespace: uos-cctv
+  labels:
+    app: fall-detection
+    board: orin
+spec:
+  replicas: 1                                   # 보드 1대 = pod 1개 (DaemonSet 대안 가능)
+  strategy:
+    type: Recreate                              # 카메라 점유 충돌 회피 (RollingUpdate 시 두 Pod 동시 동작 시도)
+  selector:
+    matchLabels:
+      app: fall-detection
+  template:
+    metadata:
+      labels:
+        app: fall-detection
+        board: orin
+    spec:
+      nodeSelector:
+        accelerator: nvidia-tegra-orin          # GPU 있는 노드에만 스케줄
+      hostNetwork: true                         # Phase B compose 와 동일 — 보드 IP 그대로 노출
+      restartPolicy: Always
+      containers:
+        - name: fall-detection
+          image: ghcr.io/squid55/uos-cctv-orin:latest
+          imagePullPolicy: Always
+          envFrom:
+            - configMapRef: { name: uos-cctv-config }
+          env:
+            - name: HEALTH_PORT
+              value: "8081"
+          resources:
+            limits:
+              nvidia.com/gpu: 1                 # NVIDIA k8s-device-plugin 전제
+              memory: 4Gi
+            requests:
+              cpu: 500m
+              memory: 1Gi
+          securityContext:
+            privileged: true                    # /dev/video0 + nvarguscamerasrc 접근
+          volumeMounts:
+            - name: tensorrt-cache
+              mountPath: /root                  # yolov8n-pose.engine 캐시
+            - name: argus-socket
+              mountPath: /tmp/argus_socket      # nvarguscamerasrc IPC
+          livenessProbe:
+            httpGet: { path: /, port: 8081 }
+            initialDelaySeconds: 120            # TensorRT engine build 첫 실행 ~5분
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet: { path: /, port: 8081 }
+            initialDelaySeconds: 60
+            periodSeconds: 10
+      volumes:
+        - name: tensorrt-cache
+          hostPath:
+            path: /var/lib/uos-cctv/orin-engine
+            type: DirectoryOrCreate
+        - name: argus-socket
+          hostPath:
+            path: /tmp/argus_socket
+            type: Socket
+---
+# yolo-stream Deployment — fall-detection 과 카메라 점유 mutually exclusive
+# replicas: 0 으로 시작. 모드 토글 시:
+#   kubectl -n uos-cctv scale deployment/fall-detection --replicas=0
+#   kubectl -n uos-cctv scale deployment/yolo-stream    --replicas=1
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: yolo-stream
+  namespace: uos-cctv
+  labels:
+    app: yolo-stream
+    board: orin
+spec:
+  replicas: 0                                   # 기본 비활성 (fall-detection 가 default)
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: { app: yolo-stream }
+  template:
+    metadata:
+      labels: { app: yolo-stream, board: orin }
+    spec:
+      nodeSelector: { accelerator: nvidia-tegra-orin }
+      hostNetwork: true
+      restartPolicy: Always
+      containers:
+        - name: yolo-stream
+          image: ghcr.io/squid55/uos-cctv-orin:latest
+          imagePullPolicy: Always
+          command: ["python3", "-u", "/opt/app/yolo_stream2.py"]
+          envFrom:
+            - configMapRef: { name: uos-cctv-config }
+          env:
+            - { name: HEALTH_PORT, value: "8080" }
+          resources:
+            limits:
+              nvidia.com/gpu: 1
+              memory: 4Gi
+          securityContext: { privileged: true }
+          volumeMounts:
+            - { name: tensorrt-cache, mountPath: /root }
+            - { name: argus-socket,   mountPath: /tmp/argus_socket }
+          readinessProbe:
+            httpGet: { path: /, port: 8080 }
+            initialDelaySeconds: 60
+            periodSeconds: 10
+      volumes:
+        - name: tensorrt-cache
+          hostPath: { path: /var/lib/uos-cctv/orin-engine, type: DirectoryOrCreate }
+        - name: argus-socket
+          hostPath: { path: /tmp/argus_socket, type: Socket }
