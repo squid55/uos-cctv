@@ -79,6 +79,87 @@
 
 설계 의도, 컴포넌트 책임 분담, 음성 supervisor, 자동 LAN/Tailscale 전환의 정확한 휴리스틱 — [docs/ARCHITECTURE.md](ARCHITECTURE.md) 참고 (11 섹션, 441 lines).
 
+### 1.1 컴포넌트 그래프 (flowchart)
+
+```mermaid
+flowchart TB
+    subgraph PC ["PC (uos-cctv host) — Python ThreadingHTTPServer :9090"]
+        UI["Frontend SPA<br/>(vanilla JS, Galmuri11 font)"]
+        BACK["Backend threads"]
+        UI -. fetch /api/* .-> BACK
+        BACK --> FRAMES[("frames dict<br/>per-board JPEG")]
+        BACK --> STATUS[("board_status<br/>CPU/MEM/TEMP")]
+        BACK --> EVENTS[("board_events<br/>AI ring buffer")]
+        BACK --> LOGS[("board_logs<br/>journalctl merge")]
+    end
+
+    subgraph EDGE ["Edge Boards (Tailscale mesh)"]
+        ORIN["Jetson Orin Nano<br/>20 TOPS Tegra<br/>YOLOv8n-Pose TensorRT FP16"]
+        RPI5["Raspberry Pi 5<br/>+ Hailo-8L 13 TOPS NPU<br/>YOLOv8s-Pose HEF"]
+        RPI3["Raspberry Pi 3B<br/>HLS 4h DVR<br/>+ WebRTC live"]
+        NANO["Jetson Nano<br/>R32 L4T<br/>MJPEG only"]
+        ZYBO["Zybo Z7-20<br/>(opt, PetaLinux)"]
+    end
+
+    BACK -- "GET /stream MJPEG (capture_stream)" --> ORIN
+    BACK -- "GET /snapshot.jpg (capture_snapshot)" --> RPI3
+    BACK -- "GET /stream MJPEG" --> NANO
+    BACK -- "GET /stream MJPEG" --> RPI5
+    BACK -- "SSH journalctl 5s" --> ORIN & RPI5 & NANO & RPI3
+    BACK -- "SSH stat 5s" --> ORIN & RPI5 & NANO & RPI3
+
+    ORIN -. "POST /api/events fall" .-> BACK
+    RPI5 -. "POST /api/events fall" .-> BACK
+
+    UI -- "click cell" --> RPI3_WEBRTC["Browser → RPi 3B :8090/player<br/>(WebRTC ~0.2s, HLS 4h)"]
+    RPI3 --- RPI3_WEBRTC
+
+    classDef pc fill:#1f6feb,color:#fff,stroke:#0d4ba8
+    classDef edge fill:#5ed68a,color:#0d2418,stroke:#2f8050
+    classDef store fill:#243240,color:#dbe2ea,stroke:#3b4d5f
+    class PC pc
+    class ORIN,RPI5,RPI3,NANO,ZYBO edge
+    class FRAMES,STATUS,EVENTS,LOGS store
+```
+
+### 1.2 Fall Detection End-to-End (sequence)
+
+사용자가 옆으로 누우면 — 카메라 frame → NPU 추론 → Python callback → fall 판별 → HTTP POST → PC 카드 빨강 알람까지 약 3.2초.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant User as 사용자<br/>(카메라 앞)
+    participant Cam as IMX477<br/>camera
+    participant Hailo as Hailo-8L NPU<br/>+ libyolov8pose_post.so
+    participant PoseServer as RPi 5 pose_server.py<br/>(Python GStreamer)
+    participant PC as PC :9090<br/>multi_board_viewer.py
+    participant Browser as Browser<br/>(EventSnapshot)
+
+    User->>Cam: 옆으로 누움
+    Note over Cam: 1280×720 @ 30fps<br/>libcamerasrc → RGB
+    Cam->>Hailo: 640×640 RGB tensor
+    Hailo->>Hailo: NPU inference 35ms<br/>Per-FPN dequantize<br/>+ NMS + scale
+    Hailo-->>PoseServer: HAILO_DETECTION roi<br/>+ HAILO_LANDMARKS (17 kpts)
+
+    Note over PoseServer: detector.analyze(<br/>  person_id, kpts, bbox_wh)
+    PoseServer->>PoseServer: nose conf 0.05 < 0.15<br/>→ _bbox_fallen() fallback<br/>→ bw > bh × 1.4<br/>→ counter > 8 → "FALLEN"
+
+    PoseServer->>+PC: POST /api/events<br/>{"type":"fall", "label":"FALLEN",<br/>  "confidence":0.73, ...}
+    Note right of PC: events_lock:<br/>  board_events.append()<br/>  latest_event_per_board[name]=ev
+    PC-->>-PoseServer: 200 {"ok": true}
+
+    loop UI polling 3s
+        Browser->>PC: GET /api/status
+        PC-->>Browser: {"latest_event": {...}}
+    end
+
+    Note over Browser: refreshEventPanel():<br/>  isFall && isNew<br/>  → playFallAlarm()<br/>  → card.fall-alert class<br/>  → flash 1.5s × 3
+    Browser->>User: 🔊 알람 + 카드 빨강
+```
+
+**Worst-case latency budget**: 카메라 33ms + NPU 35ms + 후처리 5ms + Python 1ms + POST 80ms (Tailscale direct) + UI poll **최대 3s** + render 10ms = **~3.2초**. (대부분 UI polling 간격이 지배. WebSocket push로 향상 가능, ADR #3 미래)
+
 ---
 
 ## 2. Tech Stack
@@ -212,6 +293,46 @@
 | **Decision** | **HTTP POST 보드 → PC** (rate-limit 2초/person_id) |
 | **Rationale** | (1) PC가 server이므로 보드들이 client (PC NAT 문제 없음, Tailscale로 직통) (2) MQTT broker 추가 의존성 회피 (3) WebSocket은 4보드 정도엔 과도 (4) 즉시성 충분 — POST 왕복 < 100ms 측정 |
 | **Consequence** | 보드 측 코드에 `urllib.request.Request` 한 줄 + `PC_EVENTS_URL` ENV. 가벼움 |
+
+### ADR #3.1 — Mode toggle race (P4 visualization)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant User as 사용자
+    participant Browser as Browser<br/>EventSnapshot
+    participant PC as PC<br/>/api/switch
+    participant SSH as SSH session
+    participant Orin as Jetson Orin
+    participant Cap as PC capture_stream<br/>(별도 thread)
+
+    User->>Browser: 토글 클릭<br/>(YOLOv8 → Fall)
+    Browser->>+PC: GET /api/switch?board=Orin&mode=fall
+    PC->>+SSH: ssh "systemctl stop yolo-stream;<br/>  sleep 2;<br/>  systemctl start fall-detection"
+    SSH->>+Orin: stop yolo-stream
+    Orin-->>-SSH: stopped
+    Note over Orin: 2초 대기
+    SSH->>+Orin: start fall-detection
+    Note over Orin: TensorRT engine load<br/>+ warming up 5~8s
+    PC->>PC: cfg["current_mode"]="fall"<br/>cfg["stream"]=":8081/stream"
+    PC-->>-Browser: 200 {"ok": true}
+
+    par viewer reconnect (race!)
+        Cap->>Orin: GET /stream (8081)
+        Orin--xCap: Connection refused<br/>(아직 binding 안 됨)
+        Cap->>Cap: sleep 1, retry
+        Cap->>Orin: GET /stream (8081)
+        Orin--xCap: Connection refused
+        Note over Cap: 5~8s 동안 무한 refused
+    end
+
+    Orin-->>SSH: started ✓
+    Orin->>Orin: 8081 LISTEN
+    Cap->>Orin: GET /stream (8081)
+    Orin-->>Cap: 200 OK MJPEG
+```
+
+→ [P4 fix (장기, TBD)](docs/TROUBLESHOOTING.md#p4-ai-모드-토글-timing-race-tensorrt-warm-up): switch endpoint가 새 port `LISTEN` polling까지 확인 후 cfg 갱신 (현재 즉시 갱신).
 
 ### ADR #4 — 보드별 inference offloading: edge에서 처리, PC는 receiver
 

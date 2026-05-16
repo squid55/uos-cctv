@@ -2,6 +2,70 @@
 
 > 5종 이기종 임베디드 보드를 단일 PC 대시보드로 통합 운영하기 위한 분산 시스템의 기술 설계 문서.
 
+## 데이터 흐름 (per-board variant)
+
+```mermaid
+flowchart LR
+    subgraph orin ["Jetson Orin Nano (Fall Detection)"]
+        oCam[IMX219 CSI] --> nvCap[nvarguscamerasrc<br/>1280×720@30]
+        nvCap --> ulYolo[Ultralytics YOLOv8n-Pose<br/>TensorRT FP16 engine]
+        ulYolo --> fdLogic[FallDetector<br/>kinematic + A5 fallback]
+        fdLogic --> ojpeg[cv2.imencode JPEG q=70]
+        ojpeg --> ohttp[Python http.server<br/>:8081 MJPEG]
+        fdLogic -. fall .-> opost[urllib.request POST<br/>/api/events]
+    end
+
+    subgraph rpi5 ["Raspberry Pi 5 (Hailo Pose)"]
+        rCam[IMX477] --> libcam[libcamerasrc]
+        libcam --> hef[hailonet<br/>yolov8s_pose_h8l_pi.hef]
+        hef --> hfilt[hailofilter<br/>libyolov8pose_post.so]
+        hfilt --> rtee{tee}
+        rtee -- fast --> rcb[Python callback<br/>→ FallDetector]
+        rtee -- 영상 --> rover[hailooverlay → videorate<br/>→ jpegenc]
+        rover --> rhttp[ThreadingHTTPServer<br/>:8080 MJPEG /snapshot]
+        rcb -. fall .-> rpost[urllib.request POST<br/>/api/events]
+    end
+
+    subgraph nano ["Jetson Nano (MJPEG only)"]
+        nCam[IMX219] --> gst[gst-launch:<br/>nvarguscamerasrc → nvjpegenc]
+        gst --> nhttp[stream_server.py<br/>:8080 MJPEG]
+    end
+
+    subgraph rpi3 ["Raspberry Pi 3B (DVR)"]
+        b3Cam[IMX219] --> rpicam[rpicam-vid<br/>H.264 baseline]
+        rpicam --> ffm[ffmpeg -c:v copy]
+        ffm --> hls[HLS 4h<br/>/srv/dvr/*.ts]
+        ffm --> rtsp[rtsp://localhost:8554]
+        rtsp --> mtx[MediaMTX]
+        mtx --> webrtc[WebRTC WHEP<br/>:8889 + :8189]
+        hls --> nginx[nginx :8090<br/>m3u8 + player]
+        webrtc --> nginx
+        hls -. 2s ffmpeg .-> snap[/snapshot.jpg/]
+        snap --> nginx
+    end
+
+    PC[("PC :9090<br/>multi_board_viewer.py")]
+    ohttp --> PC
+    rhttp --> PC
+    nhttp --> PC
+    nginx --> PC
+    opost --> PC
+    rpost --> PC
+
+    classDef ai fill:#5ed68a,color:#0d2418
+    classDef img fill:#5eb1ff,color:#0d2418
+    classDef pc fill:#1f6feb,color:#fff
+    class ulYolo,hef,hfilt,fdLogic,rcb ai
+    class nvCap,libcam,gst,rpicam,ffm,hls,rtsp,mtx,webrtc,nginx,snap,rhttp,nhttp,ohttp,ojpeg,rover img
+    class PC pc
+```
+
+핵심 비대칭:
+- **Orin**: Ultralytics (Python) + TensorRT — 영상 + AI inference 모두 같은 Python 프로세스
+- **RPi 5**: GStreamer pipeline + Python callback — pipeline 안에서 AI inference + 영상 fan-out
+- **Nano**: AI 없음, 카메라 stream만 (Maxwell GPU 약함)
+- **RPi 3B**: 자체 DVR 박스 — HLS 4h + WebRTC live, AI 없음 (1GB RAM)
+
 ---
 
 ## Table of Contents

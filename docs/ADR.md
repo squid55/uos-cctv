@@ -6,6 +6,54 @@
 
 ---
 
+## Threading topology (overview)
+
+```mermaid
+flowchart TB
+    Main([main thread<br/>HTTPServer.serve_forever])
+    Main --> Cap1[Thread capture_stream<br/>Jetson Orin :8081]
+    Main --> Cap2[Thread capture_snapshot<br/>RPi 3B :8090/snapshot]
+    Main --> Cap3[Thread capture_stream<br/>Jetson Nano :8080]
+    Main --> Cap4[Thread capture_stream<br/>RPi 5 :8080]
+    Main --> St1[Thread collect_status × 4<br/>SSH 5s/board]
+    Main --> Lg[Thread collect_logs<br/>SSH journalctl merge 5s]
+    Main --> Gr[Thread grid_update_loop<br/>compose /stream]
+    Main --> Au[Thread audio supervisor<br/>SSH + GStreamer]
+
+    Cap1 --> Frames[(frames dict<br/>+ lock)]
+    Cap2 --> Frames
+    Cap3 --> Frames
+    Cap4 --> Frames
+
+    Cap1 -. fps_count .-> Fps[(board_fps<br/>+ fps_lock)]
+    Cap3 -. fps_count .-> Fps
+    Cap4 -. fps_count .-> Fps
+
+    St1 --> Status[(board_status<br/>+ status_lock)]
+    Lg --> Logs[(board_logs<br/>+ logs_lock)]
+
+    HTTP[ThreadingHTTPServer<br/>thread per request]
+    Main -. spawns .-> HTTP
+    HTTP -- "/cell/<name>" --> Frames
+    HTTP -- "/api/status" --> Status
+    HTTP -- "/api/status" --> Fps
+    HTTP -- "/api/logs" --> Logs
+    HTTP -- "POST /api/events" --> Events[(board_events<br/>+ events_lock)]
+
+    Gr --> Frames
+
+    classDef thr fill:#5eb1ff,color:#0d2418
+    classDef store fill:#243240,color:#dbe2ea
+    classDef http fill:#5ed68a,color:#0d2418
+    class Cap1,Cap2,Cap3,Cap4,St1,Lg,Gr,Au thr
+    class Frames,Fps,Status,Logs,Events store
+    class HTTP,Main http
+```
+
+각 thread는 자기 lock만 잡고 dict update. lock 경합 최소화 (`fps_lock` `status_lock` `logs_lock` `events_lock` 분리).
+
+---
+
 ## ADR #1 — Threading model: 보드별 capture_stream thread + ThreadingHTTPServer
 
 ### Status
@@ -151,6 +199,40 @@ Accepted
 
 ---
 
+### State machine — capture mode 자동 분기
+
+```mermaid
+stateDiagram-v2
+    [*] --> Detect
+    Detect: capture mode 결정<br/>(보드 시작 시)
+    Detect --> SnapshotPoll: snapshot_url 필드 있음
+    Detect --> MJPEGStream: snapshot_url 없음
+
+    state MJPEGStream {
+        [*] --> Connecting
+        Connecting --> Connected: HTTP 200
+        Connecting --> Reconnect: refused/timeout
+        Reconnect --> Connecting: sleep 1s
+        Connected --> Parsing
+        Parsing --> Connected: JPEG SOI/EOI 발견
+        Parsing --> Stall: TCP backpressure<br/>(P3 함정)
+        Stall --> Reconnect: socket timeout
+    }
+
+    state SnapshotPoll {
+        [*] --> Sleep
+        Sleep --> Fetch: 2s 경과
+        Fetch --> Decoded: HTTP 200 + imdecode OK
+        Fetch --> Sleep: 실패 (log + sleep)
+        Decoded --> Sleep: frames dict 갱신
+    }
+
+    MJPEGStream --> [*]
+    SnapshotPoll --> [*]
+```
+
+---
+
 ## ADR #5 — RPi 5 Hailo: GStreamer + hailofilter `.so` 직접 사용, hailo-apps-infra 의존 회피
 
 ### Status
@@ -193,6 +275,45 @@ for det in detections:
     kpts = [(p.x(), p.y(), p.confidence()) for p in pts]
     # → COCO 17 keypoint, normalized 0~1
 ```
+
+### GStreamer pipeline 구조
+
+```mermaid
+flowchart LR
+    libcam[libcamerasrc<br/>IMX477 1280×720] --> conv1[videoconvert<br/>n-threads=2]
+    conv1 --> scale1[videoscale<br/>640×640]
+    scale1 --> hailonet[hailonet<br/>HEF inference]
+    hailonet --> q1[queue leaky]
+    q1 --> hailofilter[hailofilter<br/>libyolov8pose_post.so]
+    hailofilter --> tee{tee}
+
+    tee -- callback fast lane --> q2[queue]
+    q2 --> id[identity<br/>name=cb]
+    id --> fakesink[fakesink<br/>sync=false]
+    id -. PadProbe BUFFER .-> py["Python on_buffer<br/>roi → detections → kpts<br/>→ analyze() → POST"]
+
+    tee -- 영상 lane --> q3[queue]
+    q3 --> overlay[hailooverlay]
+    overlay --> conv2[videoconvert]
+    conv2 --> scale2[videoscale<br/>320×320]
+    scale2 --> rate[videorate<br/>1/1 cap]
+    rate --> jpegenc[jpegenc q=40]
+    jpegenc --> appsink[appsink<br/>name=jpegsink]
+    appsink -. emit new-sample .-> http["Python HTTP /stream /snapshot<br/>(MJPEG multipart serve)"]
+
+    classDef npu fill:#c084ff,color:#1a0f24
+    classDef cb fill:#5ed68a,color:#0d2418
+    classDef img fill:#5eb1ff,color:#0d2418
+    class hailonet,hailofilter npu
+    class id,py cb
+    class overlay,conv2,scale2,rate,jpegenc,appsink,http img
+```
+
+핵심:
+- **`hailofilter` 가 후처리** (.so가 NMS + scale + dequantize) → Python 후처리 코드 0
+- **callback fast lane** (보라) — `tee` 첫 갈래, `fakesink` 로 즉시 흡수, 부담 0
+- **영상 lane** (파랑) — SW jpegenc 부담 큼 → `videorate 1/1` 로 throttle
+- 두 lane 분리로 영상 stall이 callback POST에 영향 X
 
 ---
 

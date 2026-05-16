@@ -168,85 +168,103 @@ def post_fall_event(person_id, status, conf):
 
 ## 3. Sequence Diagram — Fall Event Flow
 
-```
-사용자가 옆으로 누움 (RPi 5 카메라 앞)
-        │
-        ▼
-[IMX477 카메라] ─frame─► [libcamerasrc] ─RGB─► [hailonet] ─tensor─► [hailofilter]
-        │                                                              │
-        │                                                              │ Per-FPN
-        │                                                              │ dequantize
-        │                                                              │ + NMS
-        │                                                              │ + scale
-        │                                                              ▼
-        │                                              keypoints[17] (normalized 0~1)
-        │                                                              │
-        │                                                              ▼
-        │                                            [Python callback on_buffer]
-        │                                                              │
-        │                                                              │ detector.analyze(person_id,
-        │                                                              │   keypoints, bbox_wh)
-        │                                                              │
-        │                                            FallDetector:
-        │                                              nose_conf < 0.15
-        │                                              → _bbox_fallen()
-        │                                              → bw > bh × 1.4
-        │                                              → counter > hold (8)
-        │                                              → "FALLEN"
-        │                                                              │
-        │                                                              ▼
-        │                                            post_fall_event(0, "FALLEN", 0.73, fps=26.3)
-        │                                                              │
-        │                                                              ▼ Thread spawn
-        │                                            urllib.request.Request(
-        │                                              "http://100.125.10.87:9090/api/events",
-        │                                              data=json.dumps({...}).encode(),
-        │                                              headers={"Content-Type":"application/json"})
-        │                                                              │
-        │                                                              │ Tailscale direct P2P
-        │                                                              │ (WireGuard tunnel)
-        │                                                              │ <80ms latency
-        │                                                              ▼
-   ────────────────────────── PC X13 ──────────────────────────────────
-                                                  [ViewerHandler.do_POST]
-                                                              │
-                                                              │ json.loads(body)
-                                                              │ ts 누락 → 채움
-                                                              │ with events_lock:
-                                                              │   board_events.append(ev)
-                                                              │   latest_event_per_board["RPi 5"] = ev
-                                                              ▼
-                                                  200 OK {"ok": true}
-                                                              ▲
-                                                              │
-                                                              │ (별도 thread)
-                                                  [ JS fetchStatus(3s) ]
-                                                              │
-                                                              ▼ GET /api/status
-                                                  data["Raspberry Pi 5"]["latest_event"] = ev
-                                                              │
-                                                              ▼
-                                                  refreshEventPanel():
-                                                    isFall = (ev.type === "fall")
-                                                    isNew = (lastEventTs[name] !== ev.ts)
-                                                    if (isFall && isNew && fallAlarmEnabled)
-                                                       playFallAlarm()  ← WebAudio 2-tone
-                                                    card.className += " fall-alert"
-                                                    div.className += " ev-latest fall flash"
+```mermaid
+sequenceDiagram
+    autonumber
+    actor User as 사용자
+    participant Cam as IMX477 (rpi/pisp)
+    participant Gst as GStreamer pipeline<br/>(libcamerasrc → hailonet)
+    participant Hailo as Hailo-8L NPU<br/>(yolov8s_pose_h8l_pi.hef)
+    participant Post as libyolov8pose_post.so<br/>(hailofilter)
+    participant Cb as Python on_buffer<br/>callback
+    participant Det as FallDetector<br/>(analyze)
+    participant PC as PC :9090<br/>do_POST /api/events
+    participant Store as board_events<br/>+ latest_event_per_board
+    participant Poll as JS fetchStatus(3s)
+    participant UI as EventSnapshot<br/>card render
+
+    User->>Cam: 옆으로 누움
+    Cam->>Gst: BGR 1280×720@30fps
+    Gst->>Hailo: 640×640 UINT8 tensor
+    Hailo-->>Post: Per-FPN raw INT8<br/>conv70/71/72 × 3 scales
+    Note over Post: native C++:<br/>dequantize<br/>+ anchor-free decode<br/>+ NMS IoU=0.45<br/>+ keypoint scale to original
+    Post-->>Cb: HAILO_DETECTION roi<br/>+ HAILO_LANDMARKS (17 kpts)
+
+    Cb->>Det: analyze(person_id,<br/>  [(x,y,conf)×17], (bw,bh))
+
+    Note over Det: nose conf 0.05 < 0.15<br/>→ _bbox_fallen() fallback (A5)<br/>→ bw / bh = 2.1 > 1.4<br/>→ fallen_counter++<br/>→ counter > 8 → "FALLEN"
+
+    Det-->>Cb: "FALLEN", color
+    Cb->>Cb: post_fall_event(0, "FALLEN", 0.73)<br/>rate-limit 2s/person_id<br/>spawn daemon Thread
+
+    Cb->>+PC: POST /api/events<br/>{"board":"Raspberry Pi 5",<br/>  "type":"fall", "label":"FALLEN",<br/>  "confidence":0.73,<br/>  "extra":{"engine":"Hailo-8L"}}
+    Note over PC: HTTP keep-alive over<br/>Tailscale direct P2P<br/>WireGuard tunnel<br/>RTT ~80ms
+
+    PC->>Store: with events_lock:<br/>  board_events.append(ev)<br/>  latest_event_per_board["RPi 5"]=ev<br/>  (ts 누락 시 server time 채움)
+    PC-->>-Cb: 200 {"ok": true}
+
+    rect rgba(94, 177, 255, 0.1)
+        loop every 3s (UI polling)
+            Poll->>+PC: GET /api/status
+            PC->>Store: read latest_event_per_board
+            PC-->>-Poll: {"Raspberry Pi 5":{<br/>  "latest_event": {...}, ...}}
+        end
+    end
+
+    Poll->>UI: refreshEventPanel()
+    Note over UI: isFall = (ev.type === "fall")<br/>isNew = (lastEventTs[name] !== ev.ts)<br/>if (isFall && isNew) playFallAlarm()<br/>card.className += " fall-alert"<br/>div.className += " ev-latest fall flash"
+
+    UI-->>User: 🔊 2-tone alarm<br/>+ 빨강 카드 + ⚠ FALLEN 73%<br/>+ 1.5s × 3 flash animation
 ```
 
-총 latency: **사용자 자세 변화 → UI 알람**
-- 카메라 capture: 33 ms (30 fps)
-- Hailo NPU inference: 35 ms (yolov8s_pose_h8l_pi.hef)
-- `.so` 후처리: 5 ms
-- Python callback + analyze: 1 ms
-- POST 왕복 (Tailscale direct): 80 ms
-- PC /api/status 폴링 latency (worst case): 3 s
-- UI render: <10 ms
-- **Worst case: ~3.2 초** (대부분 PC polling 3초 latency)
+### Latency Budget
+
+| Step | Time | Note |
+|---|---|---|
+| 카메라 capture | 33 ms | 30 fps frame interval |
+| Hailo NPU inference | 35 ms | yolov8s_pose_h8l_pi.hef |
+| Post-process (`.so`) | 5 ms | NMS + scale, native C++ |
+| Python `on_buffer` + `analyze` | 1 ms | GIL release in NumPy |
+| POST RTT (Tailscale direct) | 80 ms | WireGuard P2P |
+| PC `do_POST` 처리 | 2 ms | lock + dict update |
+| **UI polling worst-case** | **3000 ms** | `/api/status` 폴링 간격 |
+| UI render + audio | 10 ms | DOM + WebAudio |
+| **Total worst-case** | **~3.2 s** | Polling이 지배 |
 
 ### 향후 개선
 PC가 `/api/status` 폴링 대신 **WebSocket push** 받으면 worst case → 200ms. 그러나 ADR #3에서 polling 채택 (단순성 + 4보드 규모에서 충분).
+
+---
+
+## 3.1 `POST /api/events` 처리 흐름 (서버 internal)
+
+```mermaid
+flowchart TD
+    Start([POST /api/events 도착])
+    --> ReadBody[self.rfile.read body]
+    --> Parse{json.loads<br/>성공?}
+    Parse -- No --> Err400[400 Bad Request<br/>+ {ok:false, error}]
+    Parse -- Yes --> CheckTs{ts 필드<br/>있나?}
+    CheckTs -- No --> FillTs[ev.ts = time.strftime<br/>%Y-%m-%dT%H:%M:%S]
+    CheckTs -- Yes --> Lock
+    FillTs --> Lock[acquire events_lock]
+    Lock --> Append[board_events.append ev]
+    Append --> Update[latest_event_per_board<br/>name = ev]
+    Update --> CapCheck{len > 300<br/>EVENT_BUFFER_MAX?}
+    CapCheck -- Yes --> Trim[del board_events 0:overflow]
+    CapCheck -- No --> Release
+    Trim --> Release[release events_lock]
+    Release --> Resp[200 OK<br/>+ {ok:true}]
+    Resp --> End([end])
+    Err400 --> End
+
+    classDef ok fill:#5ed68a,color:#0d2418
+    classDef err fill:#c63a3a,color:#fff
+    classDef store fill:#243240,color:#dbe2ea
+    class Resp ok
+    class Err400 err
+    class Append,Update,Trim store
+```
 
 ---
 

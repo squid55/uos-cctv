@@ -103,6 +103,41 @@ PC `BOARDS` dict의 RPi 5에 `snapshot_url_*` 추가 → `capture_snapshot` 분�
 ### Status
 A+B 적용 후 30분 운영 OK. 4분~1시간 후 다시 stall 패턴 발견 → 재시작 또는 watchdog 필요. C는 미적용.
 
+### Stall 메커니즘 (diagram)
+
+```mermaid
+flowchart LR
+    Cam[(Camera)] --> Hailo
+    Hailo[Hailo NPU<br/>26 fps] --> Tee
+    Tee{tee fork}
+    Tee -- "callback lane<br/>(fakesink)" --> Cb[on_buffer<br/>POST events<br/>📈 26 fps 유지]
+    Tee -- "영상 lane" --> Overlay[hailooverlay]
+    Overlay --> Conv[videoconvert]
+    Conv --> Scale[videoscale 320x320]
+    Scale --> Rate[videorate 1/1]
+    Rate --> Enc[jpegenc q=40]
+    Enc --> Sink[appsink<br/>emit-signals=true<br/>drop=true max-buffers=2]
+    Sink -. emit new-sample .-> NewCb[on_new_jpeg callback<br/>_latest_jpeg = data<br/>notify_all]
+    NewCb --> Cv[_jpeg_cv]
+    Cv -. wait .-> Handler[/stream HTTP handler<br/>wfile.write JPEG/]
+    Handler --> TCP{{TCP socket<br/>to PC}}
+    TCP -. backpressure<br/>(클라이언트 못 따라옴) .-> Handler
+    Handler -. wfile.write blocked .-> NewCb
+    NewCb -. callback hang .-> Sink
+    Sink -. buffer full + drop .-> Enc
+    Enc -. throttle .-> Rate
+    Rate -. throttle .-> Scale
+
+    classDef ok fill:#5ed68a,color:#0d2418
+    classDef stall fill:#c63a3a,color:#fff
+    classDef neutral fill:#243240,color:#dbe2ea
+    class Cb ok
+    class Handler,TCP,NewCb,Sink,Enc,Rate,Scale,Conv,Overlay stall
+    class Cam,Hailo,Tee,Cv neutral
+```
+
+callback lane은 fakesink로 즉시 흡수되어 부담 0 → **fall event POST는 시간 지나도 정상**. 영상 lane은 PC 클라이언트가 못 받으면 backpressure 누적되어 stall.
+
 ---
 
 ## P4. AI 모드 토글 timing race (TensorRT warm-up)
@@ -206,6 +241,52 @@ A5 patch 후 사용자 누운 자세 시뮬레이션 → RPi 5 fall event 3건 �
 ```
 
 Jetson Orin 카드 라벨도 `FALLING 90%` → **`FALLEN 90%`** 로 갱신 (A5의 hold 카운터가 누운 자세 확정).
+
+### A5 Decision Flow (analyze)
+
+```mermaid
+flowchart TD
+    Start([on_buffer callback<br/>person detection]) --> Lms{landmarks<br/>17 keypoints?}
+    Lms -- No --> Fb[_bbox_fallen<br/>fallback]
+    Lms -- Yes --> Nose{nose conf<br/>>= 0.15?}
+    Nose -- No --> Fb
+    Nose -- Yes --> Kine[kinematic 검사]
+
+    Fb --> BboxRatio{bw / bh > 1.4?}
+    BboxRatio -- No --> Reset[fallen_counter=0<br/>return NORMAL]
+    BboxRatio -- Yes --> Inc[fallen_counter++]
+    Inc --> Hold{counter > 8<br/>fallen_hold?}
+    Hold -- No --> Warn[return WARNING]
+    Hold -- Yes --> Fallen[return FALLEN]
+
+    Kine --> Height[body_height = nose_y - ankle_y_avg]
+    Height --> ShW[shoulder_w = abs L_sh_x - R_sh_x]
+    ShW --> Ratio{body_h / sh_w<br/>< 0.7?}
+    Ratio -- No --> Velo
+    Ratio -- Yes --> Inc2[fallen_counter++]
+    Inc2 --> Hold2{counter > 8?}
+    Hold2 -- Yes --> Fallen
+    Hold2 -- No --> Warn
+
+    Velo[velocity = head_y - prev_head_y]
+    Velo --> Speed{velocity<br/>> 0.025?<br/>(5% 화면/frame)}
+    Speed -- Yes --> Falling[return FALLING<br/>+ POST event]
+    Speed -- No --> NoRet[return NORMAL]
+
+    Fallen --> Post[post_fall_event<br/>rate-limit 2s/person]
+    Falling --> Post
+
+    classDef fall fill:#c63a3a,color:#fff
+    classDef warn fill:#f5a524,color:#0d2418
+    classDef normal fill:#5ed68a,color:#0d2418
+    classDef fb fill:#5eb1ff,color:#0d2418
+    class Fallen,Falling fall
+    class Warn warn
+    class Reset,NoRet normal
+    class Fb,BboxRatio,Inc,Hold,Inc2,Hold2 fb
+```
+
+**A5 = 좌측 파랑 lane** (nose 못 보일 때 bbox aspect ratio 단독). 우측 초록 lane은 원래 kinematic.
 
 ---
 
