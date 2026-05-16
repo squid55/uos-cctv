@@ -394,3 +394,74 @@ RPi 3B (BCM2837 Cortex-A53 ×4 1.2GHz, 1GB RAM) 에 [rpi-camera-dvr](https://git
 - `top` LOAD 1.8 안정 (24h+)
 - `/snapshot.jpg` 2초마다 새 md5 검증
 - 8090/player WebRTC 정상 (~0.2s latency)
+
+---
+
+## ADR #8 — Docker Compose → K3s edge cluster (Phase D)
+
+### Status
+Proposed (2026-05-16). PoC 단계, 구현 미시작. 상세 설계는 [PHASE_D_K3S_PLAN.md](PHASE_D_K3S_PLAN.md).
+
+### Context
+Phase B (Docker Compose per board) 도입 후 다음 한계가 드러남:
+
+- 보드 1대 죽으면 PC 대시보드 cell 빈 화면 — auto-reschedule 없음
+- 코드 배포는 SSH ×4 또는 보드별 `git pull` — atomic rollout 불가능
+- 보드별 health 상태는 PC polling 으로만 — kubelet-style watch 없음
+
+UoS Cloud Computing 강의 (Myoungsung You, 2026 Spring) Week 11 "Why an Orchestrator?" (p.4) 슬라이드의 진술이 본 한계를 정확히 기술:
+
+> *"Docker by itself manages containers on one host. If the host dies, every container on it dies with it."*
+
+같은 자료 p.6 의 6개 capability (Auto Scale, Load Balancing, **Auto Rolling Update**, **Auto Healing**, Persistence Volume, Container Orchestration) 중 5개가 Phase B 미충족.
+
+### Considered Alternatives
+
+| 옵션 | Auto-heal | Rolling Update | ARM64 SBC 친화 | RAM 비용 | 비고 |
+|---|---|---|---|---|---|
+| (A) Phase B 유지 (Docker Compose) | ✗ | ✗ (SSH push) | ✓ | 0 | 현재 상태, 한계 위와 같음 |
+| **(B) K3s cluster (PC master, SBC worker)** ★ | ✓ | ✓ (kubectl rollout) | ✓✓ (단일 70MB 바이너리, ARM64 first-class) | ~150MB/worker | 강의 Week 11 일관, 실습 연계 |
+| (C) MicroK8s | ✓ | ✓ | △ (snap, Jetson L4T 충돌 보고) | ~300MB | Ubuntu Server 친화 |
+| (D) KubeEdge | ✓ | △ | ✓ | ~200MB | cloud-edge 분리 모델, 본 규모엔 과함 |
+| (E) Nomad | ✓ | ✓ | ✓ | 100MB | 강의 자료 없음, 학습 비용 |
+
+### Decision
+
+**(B) K3s** 채택. 단계적 PoC ([PHASE_D_K3S_PLAN.md](PHASE_D_K3S_PLAN.md) §8):
+- D-1: PC single-node K3s + multi_board_viewer Pod
+- D-2: Orin worker 합류 + NVIDIA device plugin
+- D-3: RPi 5 + Nano worker 합류 (Hailo 는 hostPath + privileged 우회)
+- D-4: rollout + self-heal 검증
+- D-5: Helm chart (선택)
+
+**제외**: RPi 3B (1GB RAM, kubelet 단독 ~150MB 가 카메라/HLS/WebRTC 와 경합). ADR #7 와 일관 — cluster 외부의 외부 RTSP source 로 격리.
+
+### Consequences
+
+(+)
+- 보드 죽으면 kubelet 이 pod 재시작 — Week 11 p.6 "Auto Healing" 시연 가능
+- `kubectl rollout` 으로 보드 4개 동시 atomic deploy
+- 강의 자료 ↔ 실 프로젝트 매핑 (학기 과제/포트폴리오)
+- nodeSelector 로 보드별 hardware 분리 — Week 11 p.24 DaemonSet 패턴 그대로
+
+(−)
+- 각 보드 RAM ~150MB 증가 (kubelet+containerd)
+- Hailo 공식 K8s device plugin 부재 → privileged pod 유지 (보안 trade-off)
+- PC 마스터 단일 노드 (HA 없음) — PC 죽으면 cluster down. 운영 단계 아닌 PoC 한정
+- Phase B 의 simplicity 손실 — `docker compose up` → `kubectl apply -f` 복잡도 증가
+
+### Verification (계획)
+- D-1: `kubectl get pods -n uos-cctv` 정상 + NodePort 30090 dashboard 접근
+- D-2: Orin pod 에서 `nvidia-smi` 동작 + fall_detection log 정상
+- D-4: Orin SSH 강제 reboot → kubelet restart 시 pod auto-recover 영상 캡처
+
+### 강의 슬라이드 인용
+
+- Week 11 p.4 "Why an Orchestrator?" — motivation
+- Week 11 p.5-6 "Key Capabilities" / "Capabilities in Detail" — Auto Healing / Rolling Update 정당화
+- Week 11 p.8 "Reconciliation Model" — observe→diff→act 루프
+- Week 11 p.9-11 "Architecture / Master / Worker Node" — PC=master, SBC=worker 매핑
+- Week 11 p.13, 20, 23, 24 "Pod / Controllers / DaemonSet" — manifest 설계
+- Week 11 p.28, 30, 35 "Networking / Service Types / Pod-to-Pod VXLAN" — Flannel 선택
+- Week 6 VXLAN — Pod overlay 이론
+- Week 4 p.16 "Containers: cons — Host OS dependency" — 보드별 커널 차이로 nodeSelector 필수

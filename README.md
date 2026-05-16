@@ -13,7 +13,7 @@
 
 1. [System Architecture](#1-system-architecture)
 2. [Tech Stack](#2-tech-stack)
-3. [Engineering Decisions (7 ADRs)](#3-engineering-decisions-7-adrs)
+3. [Engineering Decisions (8 ADRs)](#3-engineering-decisions-8-adrs)
 4. [Performance & Resource Budget](#4-performance--resource-budget)
 5. [Repository Layout](#5-repository-layout)
 6. [Quick Install](#6-quick-install)
@@ -22,7 +22,8 @@
 9. [Boards Configuration Deep-Dive](#9-boards-configuration-deep-dive)
 10. [Known Limitations & Trade-offs](#10-known-limitations--trade-offs)
 11. [Related Projects & Comparison](#11-related-projects--comparison)
-12. [Roadmap, License, References](#12-roadmap-license-references)
+12. [Cloud Computing 강의 매핑](#12-cloud-computing-강의-매핑)
+13. [Roadmap, License, References](#13-roadmap-license-references)
 
 ---
 
@@ -260,7 +261,7 @@ sequenceDiagram
 
 ---
 
-## 3. Engineering Decisions (7 ADRs)
+## 3. Engineering Decisions (8 ADRs)
 
 이 시스템이 지금의 모습이 된 결정들. 각 ADR에는 context, alternatives, 채택 사유, consequence.
 
@@ -374,6 +375,17 @@ sequenceDiagram
 | **Decision** | (b) — 8080 MJPEG 제거. nginx + `snapshot_loop.sh` (ffmpeg가 2초 주기 .ts 마지막 프레임 → /srv/dvr/snapshot.jpg). 뷰어 측 `capture_snapshot` (HTTP poll) 모드 |
 | **Rationale** | RPi 3B의 SW H.264 디코드가 MJPEG 출력에 필요 — DVR pipeline과 동시에 4코어 한계. 미리보기엔 0.5fps 정도면 충분 |
 | **Consequence** | RPi 3B 메인 패널 fps 0.5 (다른 보드 30fps). 시각 효과 ↓ 이지만 LOAD 안정. [rpi-camera-dvr ADR #4](https://github.com/squid55/rpi-camera-dvr) 참고 |
+
+### ADR #8 — Docker Compose → K3s edge cluster (Phase D, Proposed)
+
+| | |
+|---|---|
+| **Context** | Phase B Docker Compose 한계 — 보드 죽으면 auto-reschedule 없음, 코드 배포는 SSH ×4, rollout atomic 불가. Week 11 p.4 "Why an Orchestrator?" 가 정확히 이 한계를 진술 |
+| **Alternatives** | (A) Phase B 유지 (B) **K3s** (C) MicroK8s (D) KubeEdge (E) Nomad |
+| **Decision** | **(B) K3s**. ARM64 first-class, 단일 70MB 바이너리, 강의 Week 11 일관. PoC 5단계 (D-1 single-node ~ D-5 Helm) |
+| **Rationale** | (1) Week 11 p.6 capability 5개 (Auto Healing/Rolling Update/LB/PV/Orchestration) 모두 충족 (2) nodeSelector (Week 11 p.24) 로 보드별 GPU/NPU 핀고정 (3) Flannel VXLAN 이 Week 6 직접 연장 (4) RPi 3B는 1GB RAM 제약으로 cluster 외부 격리 |
+| **Consequence** | (+) auto-heal, atomic rollout, 강의-실 매핑. (−) 보드당 RAM ~150MB↑, Hailo K8s device plugin 부재(privileged 우회), PC 마스터 단일 노드(HA 없음) |
+| **상세** | [PHASE_D_K3S_PLAN.md](docs/PHASE_D_K3S_PLAN.md) — 토폴로지, manifest, device plugin, 단계별 PoC |
 
 ---
 
@@ -741,10 +753,38 @@ BOARDS = {
 
 ---
 
-## 12. Roadmap, License, References
+## 12. Cloud Computing 강의 매핑
 
-### 12.1 Roadmap
+본 프로젝트는 University of Seoul TNS Lab "Cloud Computing" (Myoungsung You, 2026 Spring) 강의의 핵심 개념을 실제 edge AI 멀티보드 환경에 적용한 사례다. 강의 Week ↔ repo phase 의 직접 매핑:
 
+| Week | 주제 | 본 repo 적용 | 위치 |
+|---|---|---|---|
+| 1 | Introduction | — | — |
+| 2 | Cloud Services & Technologies (on-device AI, PaaS/SaaS) | Edge AI inference 분리 (PC = receiver, board = on-device YOLOv8/Hailo) | [README §1](#1-system-architecture), [ADR #4](docs/ADR.md#adr-4--보드별-inference-offloading-edge에서-처리-pc는-receiver) |
+| 3 | Server Virtualization (VM, hypervisor) | (사용 안 함 — 보드는 bare-metal Linux) | — |
+| **4** | **Container (cgroup, namespace, Docker)** | Phase B Docker Compose per 보드 | [boards/orin/Dockerfile](boards/orin/Dockerfile), [boards/rpi5/Dockerfile](boards/rpi5/Dockerfile) |
+| 5 | Network Virtualization (LAN/WAN/Switch) | 현재 iptime LAN + Tailscale 토폴로지의 이론적 기반 | [ARCHITECTURE.md](ARCHITECTURE.md) |
+| 6 | Modern Network Virt (VXLAN) | Tailscale (WireGuard) vs Flannel (VXLAN) 비교, K8s overlay 선택 근거 | [PHASE_D_K3S_PLAN.md §7](docs/PHASE_D_K3S_PLAN.md#7-networking--tailscale-vs-flannelcalico) |
+| 7 | "Kubernetes Lab-1" (실제 내용: Docker/namespace lab) | Phase B Dockerfile 작성 시 reference (Flask 패턴) | — |
+| 9 | Storage Virtualization (RDMA, DPU 일부) | (사용 안 함 — DPU/RDMA는 DC scale, 본 PoC 규모 외) | — |
+| **11** | **Kubernetes (architecture, Pod/Service/DaemonSet, networking)** | **Phase D K3s cluster (PoC 단계)** | [PHASE_D_K3S_PLAN.md](docs/PHASE_D_K3S_PLAN.md), [ADR #8](docs/ADR.md#adr-8--docker-compose--k3s-edge-cluster-phase-d) |
+
+### 12.1 Phase별 강의 인용 트레이스
+
+- **Phase B (완료)** → Week 4 p.16 "Containers: cons — Host OS dependency" 가 Jetson L4T / RPi Debian 의 multi-arch 빌드 분기 결정의 근거
+- **Phase D (PoC 설계 완료)** → Week 11 p.4 "Why an Orchestrator?" 가 Phase B 의 한계를 정확히 진술
+- **Phase D 보드 라벨링** → Week 11 p.24 "DaemonSet Example YAML" 의 nodeSelector 패턴 그대로
+- **Phase D networking** → Week 11 p.35 "Pod-to-Pod Networking (VXLAN)" 가 Week 6 VXLAN 의 직접 연장
+
+자세한 슬라이드 페이지 매핑은 [PHASE_D_K3S_PLAN.md §9](docs/PHASE_D_K3S_PLAN.md#9-강의-슬라이드--phase-d-매핑) 참조.
+
+---
+
+## 13. Roadmap, License, References
+
+### 13.1 Roadmap
+
+- [ ] **Phase D — K3s edge cluster PoC** ([설계 완료](docs/PHASE_D_K3S_PLAN.md), 구현 D-1~D-4)
 - [ ] **RPi 5 pose_server.py systemd watchdog** — 30초 갱신 없으면 self-exit + auto-restart
 - [ ] **PC 측 임계값 slider UI** — `fall_speed`/`fallen_ratio`/`fallen_hold` 동적 조정
 - [ ] **ROI crop overlay** — 그리드에서 사용자가 위험구역 사각형 그리기 → 보드 inference crop
@@ -754,7 +794,7 @@ BOARDS = {
 - [ ] **Zybo Z7-20 합류** — PetaLinux + GStreamer RTSP (현재 토폴로지에 자리만)
 - [ ] **Configuration backup/restore** — 상단 메뉴 `Configuration`의 placeholder 채우기
 
-### 12.2 References
+### 13.2 References
 
 #### 학술 (낙상 감지)
 - [Estimating hip impact velocity and acceleration from video-captured falls using a pose estimation algorithm](https://www.nature.com/articles/s41598-025-85934-y) — Nature Scientific Reports 2025. uos-cctv의 head_y velocity 기반 fall_speed 임계값의 이론적 근거
@@ -770,13 +810,13 @@ BOARDS = {
 - [Hailo-8L datasheet](https://hailo.ai/products/ai-accelerators/hailo-8l-edge-ai-accelerator/)
 - [hailo-rpi5-examples](https://github.com/hailo-ai/hailo-rpi5-examples)
 
-### 12.3 License
+### 13.3 License
 
 MIT.
 
 본 repository의 코드는 MIT 라이선스. 사용된 외부 의존성 라이선스는 [docs/STACK.md](docs/STACK.md) 참고.
 
-### 12.4 Contributing
+### 13.4 Contributing
 
 이슈/PR 환영. 큰 변경은 사전 이슈로 논의.
 
