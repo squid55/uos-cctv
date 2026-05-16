@@ -1,0 +1,108 @@
+# Jetson Orin Nano image — multi-arch (linux/arm64) build & ghcr.io push
+#
+# Trigger:
+#   - main 브랜치 push 시 boards/orin/** 변경
+#   - 수동 (workflow_dispatch)
+#   - tag push (v*.*.*)
+#
+# 출력:
+#   ghcr.io/squid55/uos-cctv-orin:<tag>
+#   - <tag> = main 브랜치면 'latest' + 'main-<short_sha>'
+#   - v1.2.3 같은 git tag면 '1.2.3' + 'latest'
+#
+# NOTE: base image (nvcr.io/nvidia/l4t-tensorrt:r36.2.0-runtime) 는 NGC public.
+#       이미지 빌드 시 ultralytics + opencv + GStreamer apt — 첫 빌드 시 ~10분.
+
+name: build-orin-image
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'boards/orin/**'
+      - '.github/workflows/build-orin-image.yml'
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      push:
+        description: "Push image to ghcr.io (false = build only, for PR previews)"
+        required: false
+        default: 'true'
+        type: choice
+        options: ['true', 'false']
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository_owner }}/uos-cctv-orin
+
+permissions:
+  contents: read
+  packages: write       # ghcr.io push
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up QEMU (arm64 emulation)
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: |
+            image=moby/buildkit:v0.16.0
+
+      - name: Log in to ghcr.io
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.push == 'true' }}
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute tags & labels
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=tag
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=main-,enable={{is_default_branch}}
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build & push
+        uses: docker/build-push-action@v6
+        with:
+          context: boards/orin
+          file: boards/orin/Dockerfile
+          platforms: linux/arm64
+          push: ${{ github.event_name != 'workflow_dispatch' || inputs.push == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # buildx layer cache → GHA cache (다음 빌드 시 apt + pip 캐시 재사용)
+          cache-from: type=gha,scope=orin
+          cache-to: type=gha,scope=orin,mode=max
+          provenance: false      # ghcr.io에서 multi-arch manifest 깔끔하게
+
+      - name: Image summary
+        run: |
+          echo "### Built Orin image" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "Tags:" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          echo "${{ steps.meta.outputs.tags }}" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "Pull on board:" >> $GITHUB_STEP_SUMMARY
+          echo '```bash' >> $GITHUB_STEP_SUMMARY
+          echo "docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY

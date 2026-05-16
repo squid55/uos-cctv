@@ -1,0 +1,116 @@
+# Raspberry Pi 5 + Hailo-8L image — multi-arch (linux/arm64) build & ghcr.io push
+#
+# ⚠️ 현재 상태: Hailo SDK .deb 파일이 hailo-debs/ 디렉터리에 있어야 빌드 성공.
+#    GitHub repo에는 .deb 미커밋 (라이선스 + 크기). 본 workflow는:
+#       1. boards/rpi5/hailo-debs/*.deb 존재하면 정상 빌드 + push
+#       2. 없으면 'no hailo SDK' 경고 + Hailo apt 단계 skip한 시험용 image 빌드 (사용 불가)
+#
+# Workflow를 정상화하려면:
+#    A. ghcr.io 대신 self-hosted runner (보드 1대) 에서 빌드 — host apt repo 그대로 사용
+#    B. .deb 파일을 GitHub Secret/Release artifact로 별도 관리 → 빌드 시 다운로드
+#    C. Hailo 공식 Docker image (등장 시) FROM에 사용
+#
+# 본 PoC에선 옵션 A 권장 (RPi 5 self-hosted runner).
+# 본 workflow는 A 옵션 활성화될 때까지 단순 build-check만 (push: false).
+
+name: build-rpi5-image
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'boards/rpi5/**'
+      - '.github/workflows/build-rpi5-image.yml'
+  workflow_dispatch:
+    inputs:
+      push:
+        description: "Push image to ghcr.io (false = build only)"
+        required: false
+        default: 'false'
+        type: choice
+        options: ['true', 'false']
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository_owner }}/uos-cctv-rpi5
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    # 옵션 A 활성화 시 'self-hosted' 로 변경하고 보드에 actions runner 설치
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check Hailo .deb presence
+        id: hailo
+        run: |
+          if ls boards/rpi5/hailo-debs/*.deb >/dev/null 2>&1; then
+            echo "has_debs=true" >> $GITHUB_OUTPUT
+            echo "Found Hailo .deb files — full build"
+          else
+            echo "has_debs=false" >> $GITHUB_OUTPUT
+            echo "::warning::No Hailo .deb files in boards/rpi5/hailo-debs/ — building stub image (apt step skipped). See workflow header for normalization options."
+            mkdir -p boards/rpi5/hailo-debs
+            touch boards/rpi5/hailo-debs/.placeholder
+          fi
+
+      - name: Set up QEMU (arm64 emulation)
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to ghcr.io
+        if: ${{ steps.hailo.outputs.has_debs == 'true' && (github.event_name != 'workflow_dispatch' || inputs.push == 'true') }}
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute tags & labels
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=ref,event=branch
+            type=sha,prefix=main-,enable={{is_default_branch}}
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build (and optionally push)
+        uses: docker/build-push-action@v6
+        with:
+          context: boards/rpi5
+          file: boards/rpi5/Dockerfile
+          platforms: linux/arm64
+          push: ${{ steps.hailo.outputs.has_debs == 'true' && (github.event_name != 'workflow_dispatch' || inputs.push == 'true') }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=rpi5
+          cache-to: type=gha,scope=rpi5,mode=max
+          provenance: false
+
+      - name: Image summary
+        run: |
+          echo "### RPi 5 image build" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          if [ "${{ steps.hailo.outputs.has_debs }}" = "true" ]; then
+            echo "Status: full build (Hailo SDK installed)" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "Tags:" >> $GITHUB_STEP_SUMMARY
+            echo '```' >> $GITHUB_STEP_SUMMARY
+            echo "${{ steps.meta.outputs.tags }}" >> $GITHUB_STEP_SUMMARY
+            echo '```' >> $GITHUB_STEP_SUMMARY
+          else
+            echo "Status: stub build only (Hailo SDK .deb 파일 부재 → not pushed)" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "정상화 방법은 workflow 파일 헤더 주석 참고." >> $GITHUB_STEP_SUMMARY
+          fi

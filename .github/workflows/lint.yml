@@ -1,0 +1,72 @@
+# Static checks for PC + boards Python + YAML
+#
+# 목적: GitHub PR에서 빠른 sanity check
+#   - YAML 문법 (compose, workflow)
+#   - Python syntax (모든 .py)
+#   - Dockerfile lint (hadolint)
+#
+# 실패 시 CI red, push는 막지 않음 (branch protection은 별도 설정).
+
+name: lint
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Compile-check all Python
+        run: |
+          python -m compileall -q multi_board_viewer.py
+          # boards/ 의 모든 .py
+          find boards -name '*.py' -print0 | xargs -0 -I{} python -m py_compile {}
+
+      - name: Install ruff
+        run: pip install ruff==0.7.2
+
+      - name: ruff check (advisory)
+        # PoC 단계 — 실패해도 빌드 안 막음
+        continue-on-error: true
+        run: ruff check . --output-format=github
+
+  yaml:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: yamllint
+        uses: ibiqlik/action-yamllint@v3
+        with:
+          file_or_dir: '.github/workflows boards'
+          config_data: |
+            extends: relaxed
+            rules:
+              line-length: disable
+              truthy:
+                allowed-values: ['true', 'false', 'on', 'off']
+
+  dockerfile:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: hadolint (orin)
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: boards/orin/Dockerfile
+          failure-threshold: error
+      - name: hadolint (rpi5)
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: boards/rpi5/Dockerfile
+          failure-threshold: error

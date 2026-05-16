@@ -136,15 +136,30 @@ docker build -t ghcr.io/squid55/uos-cctv-rpi5:1.0 .
 docker compose up -d
 ```
 
-### Phase C — GitHub Container Registry + CI (TBD)
+### Phase C — GitHub Actions CI (active)
 
-main push 시 GitHub Actions가 multi-arch (linux/arm64) image 자동 빌드 + ghcr.io push:
-- `ghcr.io/squid55/uos-cctv-orin:1.0` / `:latest`
-- `ghcr.io/squid55/uos-cctv-rpi5:1.0` / `:latest`
+main 푸시 시 GitHub Actions가 multi-arch (linux/arm64) image 자동 빌드 + ghcr.io push.
+
+| Workflow | 파일 | 트리거 | 출력 |
+|---|---|---|---|
+| **Orin image** | [`.github/workflows/build-orin-image.yml`](../.github/workflows/build-orin-image.yml) | `boards/orin/**` 변경 + manual | `ghcr.io/squid55/uos-cctv-orin:latest`, `:main-<sha>`, `:vX.Y.Z` |
+| **RPi 5 image** | [`.github/workflows/build-rpi5-image.yml`](../.github/workflows/build-rpi5-image.yml) | `boards/rpi5/**` 변경 + manual | `ghcr.io/squid55/uos-cctv-rpi5:*` (Hailo .deb 부재 시 build-check만) |
+| **lint** | [`.github/workflows/lint.yml`](../.github/workflows/lint.yml) | push + PR | Python compile-check, ruff (advisory), yamllint, hadolint |
+
+빌드 방식:
+- `docker/setup-qemu-action` 으로 amd64 GitHub runner에서 arm64 cross-build (QEMU)
+- `cache-from/to: type=gha` 로 apt + pip 레이어 GHA 캐시 — 2번째 빌드부터 1~2분
+- `docker/metadata-action` 으로 tag 자동 (branch / git tag / latest / short sha)
+
+Hailo SDK .deb 문제 (RPi 5만 해당):
+- `.deb` 파일은 라이선스 + 크기 때문에 repo에 미커밋
+- 해결: self-hosted runner (RPi 5 1대) 사용 또는 Release artifact로 .deb 별도 관리 (workflow 헤더 주석 참고)
 
 보드 셋업:
 ```bash
-docker compose pull && docker compose up -d   # build 단계 skip
+# CI가 빌드/푸시 완료 후 보드에서
+docker login ghcr.io                          # 첫 1회 (public이면 불필요)
+docker compose pull && docker compose up -d   # 로컬 build 단계 skip
 ```
 
 자세한 검토 + Kubernetes/K3s 비교는 [README §11 Related Projects](../README.md#11-related-projects--comparison) + [Roadmap](../README.md#121-roadmap) 참고.
