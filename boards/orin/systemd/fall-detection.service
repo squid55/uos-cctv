@@ -1,0 +1,14 @@
+[Unit]
+Description=Fall Detection Camera Streaming Server
+After=network.target
+
+[Service]
+Environment=LD_LIBRARY_PATH=/home/jetson-nx/.local/lib/python3.10/site-packages/nvidia/cusparselt/lib
+ExecStart=/usr/bin/python3 -u /home/jetson-nx/fall_detection.py
+WorkingDirectory=/home/jetson-nx
+User=jetson-nx
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
