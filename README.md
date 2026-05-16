@@ -1,213 +1,183 @@
-# Multi Board Viewer
+# uos-cctv — Multi Board CCTV / Edge AI Dashboard
 
-5종 이기종 임베디드 보드(Jetson Orin / Nano / RPi / Zybo / Arty)의 카메라 영상과 USB 헤드셋 음성을 PC 한 곳에서 통합 모니터링하고 양방향 인터콤으로 협업하는 분산 시스템.
+> 5종 이기종 임베디드 보드(Jetson Orin Nano · Jetson Nano · Raspberry Pi 3B · Raspberry Pi 5 · Zybo)의 카메라 영상 + 메트릭 + AI 이벤트를 단일 PC 대시보드에서 통합 운영. Wisenet Device Manager 톤의 CCTV UI + 보드 측 inference + AI 이벤트 receiver.
 
-![Multi Board Viewer Dashboard](docs/dashboard_demo.png)
-*Jetson Orin Nano (YOLOv8 실시간 객체 탐지) + Raspberry Pi 3B 동시 스트리밍 + 대시보드*
-
-> 🏗️ **자세한 소프트웨어 스택과 아키텍처는 [ARCHITECTURE.md](ARCHITECTURE.md) 참고**
+![uos-cctv dashboard — 4 boards live](docs/dashboard_uos_cctv_4boards.png)
+*Jetson Orin (YOLOv8-Pose fall detection) · Raspberry Pi 3B (DVR + snapshot) · Jetson Nano · Raspberry Pi 5 (Hailo YOLOv8-Pose 시각화) — 4 보드 동시 운영*
 
 ---
 
 ## Features
 
-- **멀티 보드 카메라 스트림** 2×2 (또는 N×N) 그리드 뷰
-- **실시간 대시보드** — CPU / Memory / Temperature / Uptime
-- **음성 양방향 인터콤** (v1.4.0+) — 보드별 `🎧 Listen` + 글로벌 `🎤 Mic`
-- **AI 모드 전환** — Jetson Orin YOLOv8 ↔ Fall Detection 원격 전환
-- **LAN/Tailscale 자동 전환** — 같은 네트워크면 LAN 우선, 외부면 Tailscale
-- **멀티스레드 서버** — 여러 기기에서 동시 접속, 보드 자동 재연결
-- **헤드리스 엣지 always-on 모델** — 사용자 입력이 없는 보드는 PC가 SSH supervisor로 음성 파이프 자동 유지
+- **단일 화면 4 보드 그리드** (1 main + N side 레이아웃), Wisenet 스타일 다크 톤
+- **좌측 카메라 트리** — 상태 그룹(Live/Offline) + capability 태그 (`AI`/`DVR`)
+- **상단 메뉴바** — System / View / Configuration 드롭다운
+- **하단 3 탭** — Events(보드별 메트릭) / Logs(통합 journalctl) / **AI Events**(낙상·객체 검출 push)
+- **우측 EventSnapshot** — 보드별 카드 + 최신 AI 이벤트 라벨 + 모드 토글 (YOLOv8 ↔ Fall Detection)
+- **AI 이벤트 receiver** — 보드가 `POST /api/events` 로 검출 push → 카드 빨강 강조 + flash + WebAudio 알람
+- **자동 LAN/Tailscale 전환** — 같은 망이면 LAN, 외부면 Tailscale
+- **Galmuri11 픽셀 폰트** — caption + fps
+- **클릭 → DVR 새 탭** — DVR 보드는 그리드 클릭 시 8090/player/ (WebRTC ~0.2s + HLS 4h 시크백)
 
 ---
 
-## Quick Start
+## System Topology
+
+```
+                     ┌─────────────────────────────┐
+                     │   PC (X13, uos-cctv 호스트)  │
+                     │   multi_board_viewer.py      │
+                     │   :9090 ThreadingHTTPServer  │
+                     │   / 9090 dashboard           │
+                     │   /api/events POST(보드측 push) │
+                     └────┬──────────────────────┬─┘
+                          │ Tailscale / LAN       │
+       ┌──────────────────┼─────────┬─────────────┼────────────┐
+       │                  │         │             │            │
+┌──────▼──────┐   ┌───────▼──────┐ ┌▼───────┐ ┌───▼────┐  ┌────▼────┐
+│ Jetson Orin │   │ Jetson Nano  │ │ RPi 3B │ │ RPi 5  │  │ Zybo    │
+│ (사령관)     │   │ (보조 추론)   │ │(감각)  │ │(반사+AI)│ │(FPGA)   │
+│ YOLOv8-Pose │   │ MJPEG only   │ │ DVR    │ │ Hailo  │  │ (옵션)  │
+│ TensorRT    │   │ (gst MJPEG)  │ │ HLS+   │ │ Pose   │  │         │
+│ Fall mode   │   │              │ │ WebRTC │ │        │  │         │
+└─────────────┘   └──────────────┘ └────────┘ └────────┘  └─────────┘
+```
+
+---
+
+## Quick Start (PC)
+
+### 의존성
 
 ```bash
-# 의존성 설치 (PC)
-sudo apt install python3-opencv gstreamer1.0-tools \
-                 gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
-                 gstreamer1.0-plugins-ugly openssh-client
+sudo apt install -y python3-opencv python3-numpy \
+                    gstreamer1.0-tools gstreamer1.0-plugins-good \
+                    gstreamer1.0-plugins-bad openssh-client
+```
 
-# 브라우저 모드로 실행
+### 환경변수 (선택, 보드 sudo 명령에 사용)
+
+```bash
+export BOARD_SUDO_PW="<your-board-sudo-password>"   # 모드 토글 시 보드 측 systemctl 호출에 사용
+export PC_TAILSCALE_IP="100.125.10.87"               # PC의 Tailscale IP (Tailscale CLI 호출 안 될 때 fallback)
+```
+
+### 실행
+
+```bash
 python3 multi_board_viewer.py --web
-# → http://localhost:9090 에서 확인
+# → http://localhost:9090
+```
+
+다른 기기에서 접속하려면 PC의 Tailscale 노드 이름(또는 IP)으로:
+```
+http://uos-cctv:9090
+http://<PC-tailscale-ip>:9090
 ```
 
 ---
 
-## Supported Boards
+## Boards Configuration
 
-| 보드 | 영상 | 음성 (USB 헤드셋) | AI 추론 | 상태 |
-|------|------|------|--------|------|
-| Jetson Orin Nano 4GB | MJPEG/HTTP | Opus/RTP 양방향 | YOLOv8n TensorRT INT8 | ✅ 완료 |
-| Raspberry Pi 3B | MJPEG/HTTP | (헤드셋 추가 시 자동 활성) | — | ✅ 완료 |
-| Jetson Nano | MJPEG/HTTP | (헤드셋 추가 시 자동 활성) | YOLOv8n | ✅ 완료 |
-| Zybo Z7-20 | GStreamer RTSP | (PetaLinux 검토 필요) | FPGA CNN (MNIST) | ⏳ SD 굽기 대기 |
-| Arty Z7-10 | HDMI 캡처카드 | — | (FPGA 신호처리) | ⏳ 예정 |
-
----
-
-## Audio Intercom (v1.4.0)
-
-**모델**: 엣지 보드는 헤드리스(모니터/키보드 없음)이므로 **항상 송수신 ON**, PC 사용자만 토글.
-
-| 컨트롤 | 위치 | 동작 |
-|---|---|---|
-| `🎧 Listen` / `🔇 Mute` | 보드 카드 | 해당 보드 음성을 PC 스피커로 디코드/재생 토글 |
-| `🎤 Mic ON` / `🎤 Mic OFF` | 헤더 (글로벌) | PC 마이크를 모든 audio 보드에 동시 송출 (`tee`) |
-
-**시그널 흐름**:
-```
-엣지 헤드셋 mic ──Opus/RTP──▶ PC port 5004/5/6/7 (보드별)
-PC 마이크 ──Opus/RTP──▶ 모든 엣지 port 5010 (공통)
-```
-
-**검증된 코덱/네트워크**: GStreamer 1.20 + Opus 32 kbps + RTP/UDP + jitter buffer 60 ms + PLC.
-
-자세한 설계는 [ARCHITECTURE.md § Audio System](ARCHITECTURE.md#5-audio-pipeline)을 참고하세요.
-
----
-
-## Configuration
-
-`multi_board_viewer.py`의 `BOARDS` 딕셔너리에서 보드 추가:
+`multi_board_viewer.py` 상단의 `BOARDS` dict에 보드별 설정. 예시(`Jetson Orin Nano`):
 
 ```python
-BOARDS = {
-    "Jetson Orin Nano": {
-        "stream_lan":       "http://192.168.0.X:8080/stream",
-        "stream_tailscale": "http://100.77.67.60:8080/stream",
-        "ssh_lan":          "jetson-nx@192.168.0.X",
-        "ssh_tailscale":    "jetson-nx@100.77.67.60",
-        "modes": {
-            "yolo": {"service": "yolo-stream",     "port": 8080, "label": "YOLOv8"},
-            "fall": {"service": "fall-detection",  "port": 8081, "label": "Fall Detect"},
-        },
-        "current_mode": "yolo",
-        "audio": {                       # 헤드셋 추가 시만 작성
-            "tx_port": 5004,             # 보드 mic → PC
-            "rx_port": 5010,             # PC mic → 보드 (모든 엣지 공통)
-            "alsa_in":  "plughw:0,0",
-            "alsa_out": "plughw:0,0",
-            "label": "USB Headset",
-        },
+"Jetson Orin Nano": {
+    "stream_lan":       "http://<board-lan-ip>:8080/stream",
+    "stream_tailscale": "http://<board-tailscale-ip>:8080/stream",
+    "ssh_lan":          "<user>@<board-lan-ip>",
+    "ssh_tailscale":    "<user>@<board-tailscale-ip>",
+    "modes": {                          # AI 모드 토글 (Event Snapshot 카드에 표시)
+        "yolo": {"service": "yolo-stream",     "port": 8080, "label": "YOLOv8 Detection"},
+        "fall": {"service": "fall-detection",  "port": 8081, "label": "Fall Detection"},
     },
-    # 다른 보드들...
-}
+    "current_mode": "fall",
+    "journal_units": ["yolo-stream", "fall-detection"],   # 하단 Logs 탭으로 SSH journalctl 통합
+    # 옵션 필드:
+    # "dvr_url_*":      "http://<board>:8090/player/"   # 클릭 시 DVR player 새 탭
+    # "snapshot_url_*": "http://<board>:8090/snap.jpg"  # snapshot polling 모드 (capture_snapshot)
+    # "audio": {...}                                    # USB 헤드셋 Opus/RTP 양방향
+},
 ```
+
+### LAN/Tailscale 자동 전환
+
+`is_lan()` 이 `ping 192.168.0.1` 으로 같은 망인지 감지 → suffix `_lan` 또는 `_tailscale` 자동 선택. 다른 망이면 Tailscale, 같은 망이면 LAN 직접.
 
 ---
 
-## Network
+## AI Events API (보드 측 fall/object detection push)
 
-### LAN (사설망)
-```
-[공유기 LAN]
-    ├── Jetson Orin Nano  (192.168.0.X)
-    ├── Jetson Nano        (192.168.0.11)
-    ├── Raspberry Pi 3B    (192.168.0.13)
-    ├── Zybo Z7-20         (192.168.0.14, 예정)
-    └── PC (뷰어)          → 동일 네트워크 자동 감지
-```
+보드 측 inference 코드가 검출 결과를 PC로 push:
 
-### Tailscale (외부 접속)
-
-WireGuard 기반 P2P VPN. 외부 네트워크(LTE/5G/카페)에서도 동일 코드로 동작.
-
-```
-[Tailscale Network]
-    PC           100.125.10.87    → 통합 뷰어 :9090
-    Jetson Orin  100.77.67.60     → YOLOv8 스트림 :8080
-    RPi 3B       100.123.127.114  → 카메라 스트림 :8080
-    Jetson Nano  100.125.186.100  → 카메라 스트림 :8080
-```
-
-설치 (각 보드 + PC):
 ```bash
-curl -fsSL https://tailscale.com/install.sh | sudo sh
-sudo tailscale up
+curl -X POST -H "Content-Type: application/json" \
+     -d '{"board":"Raspberry Pi 5",
+          "type":"fall",
+          "label":"falling",
+          "confidence":0.92,
+          "extra":{"engine":"Hailo-8L YOLOv8s-Pose"}}' \
+     http://<PC>:9090/api/events
 ```
 
-뷰어가 `is_lan()`으로 자동 판별 — 같은 LAN이면 사설 IP, 아니면 Tailscale IP를 사용합니다.
+PC 뷰어 동작:
+- `/api/status` 의 `latest_event` 필드로 우측 EventSnapshot 카드에 표시
+- type=`fall` 일 때 카드 빨강 강조 + ⚠ icon + flash + 알람
+- 하단 AI Events 탭에 누적 (시간/보드/type/label/conf/bbox)
+- mock 테스트: `curl http://localhost:9090/api/events/mock?board=Jetson%20Orin%20Nano&label=person`
 
 ---
 
-## Auto Start
+## 아키텍처 / 백엔드
 
-| 보드 | 서비스 | 트리거 | 상태 |
-|---|---|---|---|
-| Jetson Orin | `yolo-stream.service` / `fall-detection.service` | systemd | 등록 완료 |
-| RPi 3B | `camera-stream.service` | systemd | 등록 완료 |
-| Jetson Nano | `camera-stream.service` | systemd | 등록 완료 |
-| (음성) 모든 audio 보드 | PC 뷰어의 SSH supervisor | 뷰어 기동 시 자동 | 코드 통합됨 |
-
-음성 쪽은 일반 systemd가 아니라 **SSH supervisor 패턴**을 사용합니다. PC 뷰어가 시작될 때 SSH로 엣지 GStreamer 파이프를 띄우고, supervisor 스레드가 8초마다 자식 상태를 점검해 죽으면 재시작 (sudo 권한 없이도 systemd Restart=always와 동일한 효과).
-
----
-
-## AI Mode Switching
-
-대시보드에서 Jetson Orin Nano의 AI 모드를 실시간 전환:
-
-| 모드 | 설명 | 포트 |
-|------|------|------|
-| **YOLOv8 Detection** | 80종 객체 탐지 (person, car, bottle...) | 8080 |
-| **Fall Detection** | YOLOv8-Pose 포즈 추정 + 추락/쓰러짐 감지 | 8081 |
-
-대시보드 → 모드 버튼 → SSH로 Jetson `systemctl stop/start` → 캡처 스레드가 새 포트에 자동 재연결.
-
----
-
-## Software Stack (요약)
-
-| 계층 | 기술 |
+| 영역 | 구현 |
 |---|---|
-| AI 추론 | YOLOv8n + TensorRT INT8 (Orin), FPGA CNN MNIST (Zybo) |
-| 영상 인코딩 | MJPEG over HTTP `multipart/x-mixed-replace` |
-| 음성 인코딩 | Opus 32 kbps over RTP/UDP |
-| 미디어 프레임워크 | GStreamer 1.20 (alsasrc, opusenc, rtpopuspay, tee, rtpjitterbuffer, ...) |
-| 백엔드 | Python 3.10 + `ThreadingHTTPServer` + `subprocess` + `threading` |
-| 영상 처리 | OpenCV 4 (JPEG SOI/EOI 직접 파싱, 그리드 합성) |
-| 프론트엔드 | Vanilla JS + HTML5 + CSS3 (단일 파일 임베드) |
-| 네트워크 | Tailscale (WireGuard) + 자동 LAN/VPN 전환 |
-| 원격 자동화 | SSH (영상 = systemd, 음성 = SSH supervisor) |
+| **그리드 영상** | `capture_stream` (MJPEG 무한 stream parsing) — boards.modes/port 자동 |
+| **저비용 보드 (DVR 등)** | `capture_snapshot` (2초 polling) — `snapshot_url` 필드로 분기 |
+| **상태 수집** | `collect_status` SSH per board (5초 주기) — CPU/MEM/TEMP/UPTIME |
+| **로그 통합** | `collect_logs` SSH `journalctl -u <unit> --since "30 sec ago"` 5초 주기, dedup |
+| **fps 실시간** | `/api/fps` 1초 polling (status 3초와 분리) |
+| **AI 이벤트** | `POST /api/events` 수신 + `latest_event_per_board` dict |
+| **HTTP 서버** | `ThreadingHTTPServer` (multi-client, MJPEG `/stream`, `/cell/<name>`, `/snapshot`) |
+| **음성** | Opus/RTP via GStreamer subprocess + SSH supervisor (USB 헤드셋 보드) |
 
-깊은 설명: **[ARCHITECTURE.md](ARCHITECTURE.md)**
-
----
-
-## Related
-
-- [Jetson-AI-Camera](https://github.com/squid55/Jetson-AI-Camera) — Jetson Orin Nano YOLOv8 실시간 추론
-- [Construction-Safety-AI](https://github.com/squid55/Construction-Safety-AI) — 건설현장 추락사고 AI 감지
+자세한 설계는 [ARCHITECTURE.md](ARCHITECTURE.md) 참고.
 
 ---
 
-## Changelog
+## 보드 측 코드 (선택)
 
-### v1.4.0 (2026-05-01) — Audio Intercom
-- 양방향 음성 통신 (Opus/RTP) — Phase 1/2 검증 + Phase 3 통합
-- USB 헤드셋 → PC 스피커 (포트별 보드 분리)
-- PC 마이크 → 모든 엣지 동시 송출 (GStreamer `tee`)
-- 헤더 글로벌 `🎤 Mic ON/OFF` + 보드 카드별 `🎧 Listen / 🔇 Mute`
-- 헤드리스 엣지 always-on 모델 + SSH supervisor 자동 재시작
-- LAN/Tailscale 자동 PC IP 선택 (`get_pc_ip_for_board()`)
-- API: `/api/listen`, `/api/mic`, `/api/status`에 `audio.edge`/`audio.listen`/`_pc_mic` 추가
-- 신규 문서: [ARCHITECTURE.md](ARCHITECTURE.md) — 소프트웨어 스택, 데이터 흐름, VoIP 비교
+본 repo는 PC 뷰어 메인. 보드 측 코드는 별도이지만 통합 흐름 참고용 위치:
 
-### v1.3.0 (2026-03-30)
-- AI 모드 전환 (YOLOv8 ↔ Fall Detection)
-- 대시보드 모드 전환 버튼 UI, SSH 원격 서비스 전환
+| 보드 | 역할 | 코드 위치 (보드 측) |
+|---|---|---|
+| Jetson Orin | YOLOv8-Pose TensorRT + fall detection 로직 + `POST /api/events` | `~/fall_detection.py` (관절 keypoint head_y 미분 + bbox aspect ratio fallback) |
+| RPi 5 | Hailo-8L `yolov8s_pose_h8l_pi.hef` + GStreamer hailofilter callback | `~/rpi5-camera-stream/pose_server.py` |
+| RPi 3B | DVR (HLS 4h + WebRTC) | `~/rpi-camera-dvr/` (별도 repo `rpi-camera-dvr`) |
+| Jetson Nano | 단순 MJPEG 카메라 | `~/stream_server.py` |
 
-### v1.2.0 (2026-03-29)
-- 멀티스레드 HTTP 서버 (동시 접속 지원)
-- Tailscale VPN 외부 접속 설정
-- systemd 자동 시작 서비스 등록 (Jetson + RPi)
+---
 
-### v1.1.0 (2026-03-29)
-- 실시간 대시보드 (CPU, 메모리, 온도, 업타임)
+## 알려진 한계
 
-### v1.0.0 (2026-03-29)
-- 멀티 보드 카메라 스트리밍 통합 뷰어
-- 2×2 그리드, 보드 자동 재연결, 브라우저/OpenCV 모드
+- **회전 자세 (45도+)**: COCO-Pose 학습 데이터 직립 편향 → 누운 사람 keypoint regression 실패. **bbox aspect ratio fallback** (`bw > bh × 1.4` → FALLEN) 으로 우회. 학술 향상: YOLOv8-OBB, RTMPose, custom fine-tune
+- **Small object (화면 1/3 이하)**: 입력 640×640 + feature pyramid 정보 손실. 우회: 카메라 가까이 + ROI crop UI (TBD)
+- **RPi 5 영상 송출 stall**: GStreamer `appsink emit-signals + drop=true` 콤보의 시간 지나면 stall (1시간~4분). 우회: snapshot polling + 주기 재시작 (TBD: systemd watchdog)
+- **모드 토글 timing**: TensorRT engine warming 5~8초. UI는 즉시 새 URL 시도 → 무한 refused. 우회: SSH 직접 stop/start + 10초 대기
+
+---
+
+## Roadmap
+
+- [ ] systemd watchdog for pose_server.py self-healing (RPi 5 stall fix)
+- [ ] PC 측 임계값 slider UI — fall_speed / fallen_ratio / fallen_hold 동적 조정
+- [ ] ROI crop overlay — uos-cctv 그리드에서 사용자가 위험구역 그리기 → 보드 inference crop
+- [ ] LSTM 후처리 학습 — kinematic + 시계열, false positive 감소
+- [ ] Custom YOLOv8-Pose fine-tuning (Le2i + NTU + 자체)
+- [ ] AI Events Severity 등급 + 알림 webhook (Telegram, Slack)
+
+---
+
+## License
+
+MIT
