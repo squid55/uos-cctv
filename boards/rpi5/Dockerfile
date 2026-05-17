@@ -1,14 +1,20 @@
 # Raspberry Pi 5 + Hailo-8L — Pose & Fall Detection container
 #
-# Base: Debian 13 (Trixie) ARM64. Hailo SDK는 apt repo에서 설치.
+# Base: Debian 13 (Trixie) ARM64.
+#
+# Host volume mount 으로 가져오는 것 (compose/k8s manifest 참고):
+#   - /usr/share/hailo-models               (HEF 모델 파일)
+#   - /usr/lib/aarch64-linux-gnu/hailo      (libyolov8pose_post.so 등 tappas post)
+#   - /usr/share/libcamera                  (IMX477 IPA tuning)
+#   - /usr/lib/aarch64-linux-gnu/libcamera  (IPA 모듈)
+#
+# 그러므로 image 안에는 GStreamer 만 있으면 충분.
+# libcamera 라이브러리는 host 가 제공 (보드 OS의 rpicam-apps 와 같은 0.7.x 버전 사용).
 #
 # 빌드 (Pi 5 위에서 또는 buildx + arm64):
 #   docker build -t ghcr.io/squid55/uos-cctv-rpi5:1.0 .
 #
-# 실행:
-#   docker compose up -d
-#
-# NOTE: Hailo PCIe 디바이스 (`/dev/hailo0`) host에 노출되어야. 보드 측 hailo-pcie-driver 설치 + 부팅 완료 필요.
+# NOTE: Hailo PCIe 디바이스 (`/dev/hailo0`) host에 노출되어야.
 
 FROM debian:trixie-slim
 
@@ -18,7 +24,8 @@ LABEL org.opencontainers.image.licenses="MIT"
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-# 시스템 의존성 — GStreamer + libcamera + Python
+# 시스템 의존성 — GStreamer + Python (libcamera 는 host volume mount)
+# libcamera0.4 는 debian:trixie 표준 (host 의 0.7 과 ABI 차이 가능하나 host mount 가 우선)
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates curl gnupg2 \
         python3 python3-dev python3-pip \
@@ -27,7 +34,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
         gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly \
         gstreamer1.0-libcamera \
-        libcamera0.7 libcamera-ipa \
+        libcamera0.4 \
     && rm -rf /var/lib/apt/lists/*
 
 # Hailo apt repo 추가 + hailo-all install

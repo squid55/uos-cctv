@@ -1,18 +1,23 @@
 # Jetson Orin Nano — Fall Detection container
 #
-# Base: NVIDIA L4T TensorRT runtime (multi-arch, Tegra Orin compatible)
-#   https://catalog.ngc.nvidia.com/orgs/nvidia/containers/l4t-tensorrt
+# Base: NVIDIA L4T JetPack (TensorRT, CUDA, cuDNN 통합)
+#   https://catalog.ngc.nvidia.com/orgs/nvidia/containers/l4t-jetpack
 #
-# 빌드 (Jetson Orin 위에서, 또는 buildx로 cross-build):
+# Why l4t-jetpack 대신 l4t-tensorrt 가 아닌가:
+#   - l4t-tensorrt 는 NGC 에서 anonymous pull 불가 (private)
+#   - l4t-jetpack 은 public + TensorRT/CUDA/cuDNN 모두 포함 (단 이미지 큼 ~10GB)
+#   - Phase D-2 PoC 단계는 빌드 가능성이 image 크기보다 우선
+#
+# Tag 선택: Orin 보드의 실제 L4T R36 rev 5.0 (2026-01-16) ≈ JetPack 6.2 ≈ r36.4.0
+#   docker manifest inspect 로 검증된 tag 만 사용
+#
+# 빌드:
 #   docker build -t ghcr.io/squid55/uos-cctv-orin:1.0 .
-#
-# 실행:
-#   docker compose up -d
 #
 # NOTE: 첫 실행 시 TensorRT engine build (~5분). 이후 cached.
 
-ARG L4T_VERSION=r36.2.0
-FROM nvcr.io/nvidia/l4t-tensorrt:${L4T_VERSION}-runtime
+ARG L4T_VERSION=r36.4.0
+FROM nvcr.io/nvidia/l4t-jetpack:${L4T_VERSION}
 
 LABEL org.opencontainers.image.source="https://github.com/squid55/uos-cctv"
 LABEL org.opencontainers.image.description="Jetson Orin Nano — YOLOv8n-Pose TensorRT + Fall Detection + POST /api/events"
@@ -20,13 +25,13 @@ LABEL org.opencontainers.image.licenses="MIT (this code) + AGPL-3.0 (Ultralytics
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-# 시스템 의존성 (apt)
+# 시스템 의존성 (apt) — JetPack base 이미 CUDA/TensorRT 포함, 추가만:
 RUN apt-get update && apt-get install -y --no-install-recommends \
         python3 python3-pip python3-dev \
         python3-opencv python3-numpy \
         gstreamer1.0-tools gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
         libgstreamer1.0-dev \
-        ca-certificates \
+        ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 
 # Python: Ultralytics (AGPL-3.0)
@@ -35,7 +40,8 @@ RUN pip3 install --no-cache-dir --break-system-packages "ultralytics<8.4"
 
 # 모델 사전 다운로드 (이미지 빌드 시 한 번)
 RUN python3 -c "from ultralytics import YOLO; YOLO('yolov8n-pose.pt')" \
-    && mv /root/yolov8n-pose.pt /opt/yolov8n-pose.pt
+    && mv yolov8n-pose.pt /opt/yolov8n-pose.pt 2>/dev/null \
+    || (find / -name 'yolov8n-pose.pt' -exec mv {} /opt/yolov8n-pose.pt \;)
 
 # 코드 배포
 WORKDIR /opt/app
