@@ -1,0 +1,11 @@
+# Hailo SDK .deb 파일을 여기에 두면 Docker image 빌드 시 자동 install.
+#
+# 비어있는 상태 (이 .gitkeep 파일만 있는 경우):
+#   - K8s manifest 의 hostPath 가 host 의 /usr/share/hailo-models 와
+#     /usr/lib/aarch64-linux-gnu/hailo 를 mount → host SDK 그대로 사용
+#   - CI 빌드 시 stub image 생성 (hailo apt 단계 skip)
+#
+# .deb 파일 추가하려면:
+#   - 보드에서 apt download hailo-tappas-core python3-hailo-tappas hailort
+#   - 또는 Hailo developer zone 에서 다운로드
+#   - 이 디렉터리에 복사 후 commit (단, .deb 파일 크기 크니 .gitignore 권장)

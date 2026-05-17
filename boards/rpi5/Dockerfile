@@ -49,10 +49,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 #  && rm -rf /var/lib/apt/lists/*
 #
 # 또는 .deb 파일 직접 copy + dpkg install (사용자 환경 의존)
-COPY hailo-debs/*.deb /tmp/hailo-debs/
+# 디렉터리 통째 복사 (glob *.deb 은 빈 디렉터리에서 build fail — RPi5 PoC 시 cache stub 빌드 지원)
+COPY hailo-debs/ /tmp/hailo-debs/
 RUN if ls /tmp/hailo-debs/*.deb 2>/dev/null; then \
         apt-get update && apt-get install -y --no-install-recommends /tmp/hailo-debs/*.deb \
         && rm -rf /var/lib/apt/lists/* /tmp/hailo-debs ; \
+    else \
+        echo "No Hailo .deb files — stub image. K8s runtime is hostPath mount." ; \
     fi
 
 # 코드 배포

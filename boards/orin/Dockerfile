@@ -36,7 +36,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Python: Ultralytics (AGPL-3.0)
 # 큰 변경 회피 위해 8.4 미만 pin
-RUN pip3 install --no-cache-dir --break-system-packages "ultralytics<8.4"
+#
+# pip 먼저 upgrade — l4t-jetpack:r36.4.0 의 base pip 가 옛 버전 (22.x)
+# 이라 '--break-system-packages' 옵션 모름. 최신 pip 후 PEP 668 우회.
+RUN python3 -m pip install --no-cache-dir --upgrade pip \
+    && python3 -m pip install --no-cache-dir --break-system-packages "ultralytics<8.4"
 
 # 모델 사전 다운로드 (이미지 빌드 시 한 번)
 RUN python3 -c "from ultralytics import YOLO; YOLO('yolov8n-pose.pt')" \
